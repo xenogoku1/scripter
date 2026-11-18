@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AuthInput from '../components/AuthInput.vue'
 import api from '../services/api'
+import { signInWithGoogle } from '../services/supabase'
 
 const router = useRouter()
 
@@ -12,6 +13,7 @@ const email = ref('')
 const password = ref('')
 const errorMessage = ref('')
 const isLoading = ref(false)
+const isGoogleLoading = ref(false)
 
 const handleRegister = async () => {
   errorMessage.value = ''
@@ -28,10 +30,10 @@ const handleRegister = async () => {
     router.push('/login')
   } catch (error) {
     console.error("Registration error:", error)
-    
+
     // Human-friendly error translation logic
     const detail = error.response?.data?.detail
-    
+
     if (Array.isArray(detail)) {
       // Pydantic validation errors format catch
       errorMessage.value = "Please enter a valid email address and ensure your password is at least 6 characters."
@@ -47,16 +49,18 @@ const handleRegister = async () => {
 }
 
 const handleGoogleSignup = async () => {
-  try {
-    const response = await api.getGoogleAuthUrl()
-    if (response.data.url) {
-      // Redirect browser to Google's login page
-      window.location.href = response.data.url
-    }
-  } catch (error) {
+  errorMessage.value = ''
+  isGoogleLoading.value = true
+
+  // Goes straight to Google from the browser (no backend round trip).
+  const { error } = await signInWithGoogle()
+
+  if (error) {
     console.error("Google auth error:", error)
     errorMessage.value = "Could not connect to Google sign-in. Try again."
+    isGoogleLoading.value = false
   }
+  // On success the browser navigates to Google, so there is nothing else to do here.
 }
 </script>
 
@@ -101,9 +105,9 @@ const handleGoogleSignup = async () => {
         <div class="flex-grow border-t border-white/10"></div>
       </div>
 
-      <!-- Sign in with Google Button -->
-      <button @click="handleGoogleSignup"
-        class="w-full py-3 px-4 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-sm sm:text-base font-semibold text-[#e0f6ff] flex items-center justify-center gap-3 transition-all cursor-pointer group">
+      <!-- Sign up with Google Button -->
+      <button @click="handleGoogleSignup" :disabled="isGoogleLoading"
+        class="w-full py-3 px-4 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-sm sm:text-base font-semibold text-[#e0f6ff] flex items-center justify-center gap-3 transition-all cursor-pointer group disabled:opacity-60">
         <svg class="w-5 h-5 transition-transform group-hover:scale-110" viewBox="0 0 24 24">
           <path fill="#4285F4"
             d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z" />
@@ -114,7 +118,7 @@ const handleGoogleSignup = async () => {
           <path fill="#EA4335"
             d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.23 0 3.15 2.68 1.18 6.61l4.09 3.15c.95-2.85 3.6-4.96 6.73-4.96z" />
         </svg>
-        Sign up with Google
+        {{ isGoogleLoading ? 'Opening Google...' : 'Sign up with Google' }}
       </button>
 
       <!-- Footer Link -->

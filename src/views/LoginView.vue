@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AuthInput from '@/components/AuthInput.vue'
 import api from '../services/api'
-import { supabase } from '../services/supabase'
+import { supabase, signInWithGoogle } from '../services/supabase'
 
 const router = useRouter()
 
@@ -12,6 +12,7 @@ const email = ref('')
 const password = ref('')
 const errorMessage = ref('')
 const isLoading = ref(false)
+const isGoogleLoading = ref(false)
 
 const handleLogin = async () => {
   errorMessage.value = ''
@@ -23,49 +24,55 @@ const handleLogin = async () => {
       password: password.value,
     })
 
-    console.log("Login successful:", response.data)
+    if (!response.data.access_token || !response.data.refresh_token) {
+      throw new Error('Login response is missing authentication tokens.')
+    }
 
-    // Store the access token in localStorage (or sessionStorage)
-    if (response.data.access_token) {
-      localStorage.setItem('access_token', response.data.access_token)
+    // Hand the session to supabase-js. It stores it, the router guard sees it,
+    // and the listener in supabase.js mirrors the tokens to localStorage for api.js.
+    const { error: sessionError } = await supabase.auth.setSession({
+      access_token: response.data.access_token,
+      refresh_token: response.data.refresh_token,
+    })
+    if (sessionError) throw sessionError
 
-    // Save user identifier (adjust based on what your backend returns in response.data)
-    const username = response.data.username || email.value.split('@')[0]
-    localStorage.setItem('scripter_username', username)
-  }
-    // Redirects user to the dashboard
     router.push('/dashboard')
-} catch (error) {
-  console.error("Login error:", error)
 
-  // Human-friendly error parsing
-  const detail = error.response?.data?.detail
-  if (typeof detail === 'string') {
-    errorMessage.value = detail
-  } else {
-    errorMessage.value = "Invalid email or password. Please try again."
+  } catch (error) {
+    console.error('Login error:', error)
+
+    const detail = error.response?.data?.detail
+
+    if (typeof detail === 'string') {
+      errorMessage.value = detail
+    } else {
+      errorMessage.value =
+        error.message || 'Invalid email or password. Please try again.'
+    }
+
+  } finally {
+    isLoading.value = false
   }
-} finally {
-  isLoading.value = false
-}
 }
 
 const handleGoogleLogin = async () => {
-  try {
-    const response = await api.getGoogleAuthUrl()
-    if (response.data.url) {
-      // Redirect browser to Google's login page
-      window.location.href = response.data.url
-    }
-  } catch (error) {
-    console.error("Google auth error:", error)
-    errorMessage.value = "Could not connect to Google sign-in. Try again."
+  errorMessage.value = ''
+  isGoogleLoading.value = true
+
+  // Goes straight to Google from the browser (no backend round trip).
+  const { error } = await signInWithGoogle()
+
+  if (error) {
+    console.error('Google auth error:', error)
+    errorMessage.value = 'Could not connect to Google sign-in. Try again.'
+    isGoogleLoading.value = false
   }
+  // On success the browser navigates to Google, so there is nothing else to do here.
 }
 
 const handleForgotPassword = async () => {
   if (!email.value) {
-    errorMessage.value = "Please enter your email address above first."
+    errorMessage.value = 'Please enter your email address above first.'
     return
   }
 
@@ -79,10 +86,14 @@ const handleForgotPassword = async () => {
 
     if (error) throw error
 
-    errorMessage.value = "Password reset link sent! Check your inbox."
+    errorMessage.value = 'Password reset link sent! Check your inbox.'
+
   } catch (error) {
-    errorMessage.value = error.message || "Could not send reset email. Try again."
-    console.error("Forgot password error:", error)
+    errorMessage.value =
+      error.message || 'Could not send reset email. Try again.'
+
+    console.error('Forgot password error:', error)
+
   } finally {
     isLoading.value = false
   }
@@ -141,8 +152,9 @@ const handleForgotPassword = async () => {
       </div>
 
       <!-- Sign in with Google / Gmail Button -->
-      <button @click="handleGoogleLogin"
-        class="w-full py-3 px-4 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-sm sm:text-base font-semibold text-[#e0f6ff] flex items-center justify-center gap-3 transition-all cursor-pointer group">
+      <button @click="handleGoogleLogin" :disabled="isGoogleLoading"
+        class="w-full py-3 px-4 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-sm sm:text-base font-semibold text-[#e0f6ff] flex items-center justify-center gap-3 transition-all cursor-pointer group disabled:opacity-60">
+
         <!-- Google Icon SVG -->
         <svg class="w-5 h-5 transition-transform group-hover:scale-110" viewBox="0 0 24 24">
           <path fill="#4285F4"
@@ -154,7 +166,8 @@ const handleForgotPassword = async () => {
           <path fill="#EA4335"
             d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.23 0 3.15 2.68 1.18 6.61l4.09 3.15c.95-2.85 3.6-4.96 6.73-4.96z" />
         </svg>
-        Sign in with Google
+
+        {{ isGoogleLoading ? 'Opening Google...' : 'Sign in with Google' }}
       </button>
 
       <!-- Footer Navigation Link -->

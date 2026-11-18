@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import api from '@/services/api'
 
 defineProps({
   user: Object
@@ -10,12 +11,13 @@ const isRecording = ref(false)
 const isPaused = ref(false)
 const isStarting = ref(false)
 const micError = ref('')
+const uploadError = ref('')
 const elapsed = ref(0) // seconds recorded
 
 // Side panel drawer state for saved transcripts
 const isDrawerOpen = ref(false)
 
-// Mock saved transcripts history (ready to connect to Supabase/Backend later)
+// Mock saved transcripts history
 const savedTranscripts = ref([
   { id: 1, title: 'YouTube Tech Review Draft', date: 'Today, 2:45 PM', duration: '03:42', preview: 'Welcome back to the channel, today we are looking at...' },
   { id: 2, title: 'Podcast Episode 14 - AI Trends', date: 'Yesterday', duration: '12:15', preview: 'In this episode we discuss the rapid evolution of...' },
@@ -30,44 +32,219 @@ const timeLabel = computed(() => {
   return `${h}:${m}:${sec}`
 })
 
-/* ---------- Microphone analysis ---------- */
+/* ---------- Config ---------- */
+const SEGMENT_MS = 5 * 60 * 1000 // a new self-contained audio file every 5 minutes
+
+/* ---------- Audio Graph & MediaRecorder State ---------- */
 let stream = null
 let audioCtx = null
 let source = null
 let analyser = null
 let timeData = null
 let freqData = null
+let recorderStream = null
+let mimeType = ''
+
+let mediaRecorder = null
+let segmentIndex = 0
+let segmentStartMs = 0
+let sessionId = ''
+
 let timerId = 0
 let startedAt = 0
-let totalPausedSeconds = 0
+let totalPausedMs = 0
 let pauseStartedAt = 0
 
 const level = ref(0) 
 const pitch = ref(0) 
 const rec = ref(0)   
 
-const startMic = async () => {
-  stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-  })
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-  if (audioCtx.state === 'suspended') await audioCtx.resume()
-  analyser = audioCtx.createAnalyser()
-  analyser.fftSize = 1024
-  analyser.smoothingTimeConstant = 0.5
-  source = audioCtx.createMediaStreamSource(stream)
-  source.connect(analyser)
-  timeData = new Uint8Array(analyser.fftSize)
-  freqData = new Uint8Array(analyser.frequencyBinCount)
+const pickMimeType = () => {
+  const options = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+  return options.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || ''
 }
 
-const stopMic = () => {
+const teardownAudio = () => {
   if (stream) stream.getTracks().forEach((tr) => tr.stop())
   if (source) source.disconnect()
   if (audioCtx && audioCtx.state !== 'closed') audioCtx.close()
-  stream = audioCtx = source = analyser = timeData = freqData = null
+  stream = audioCtx = source = analyser = timeData = freqData = recorderStream = null
 }
 
+const buildAudioGraph = async () => {
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+  })
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+  if (audioCtx.state === 'suspended') await audioCtx.resume()
+
+  analyser = audioCtx.createAnalyser()
+  analyser.fftSize = 1024
+  analyser.smoothingTimeConstant = 0.5
+
+  source = audioCtx.createMediaStreamSource(stream)
+  source.connect(analyser)
+
+  timeData = new Uint8Array(analyser.fftSize)
+  freqData = new Uint8Array(analyser.frequencyBinCount)
+
+  // Stream destination for MediaRecorder chunks
+  const dest = audioCtx.createMediaStreamDestination()
+  source.connect(dest)
+  recorderStream = dest.stream
+}
+
+/* ---------- Segmented Recording ---------- */
+const beginSegment = (startMs) => {
+  const recObj = new MediaRecorder(recorderStream, mimeType ? { mimeType } : undefined)
+  recObj.meta = { index: segmentIndex++, final: false, chunks: [] }
+
+  recObj.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) recObj.meta.chunks.push(e.data)
+  }
+
+  recObj.onstop = () => {
+    const { index, final, chunks } = recObj.meta
+    if (chunks.length) {
+      enqueueUpload(new Blob(chunks, { type: recObj.mimeType || mimeType }), index, final)
+    }
+    if (final) teardownAudio()
+  }
+
+  recObj.start()
+  mediaRecorder = recObj
+  segmentStartMs = startMs
+}
+
+const rotateSegment = (recordedMs) => {
+  const prev = mediaRecorder
+  beginSegment(recordedMs)
+  if (prev && prev.state !== 'inactive') prev.stop()
+}
+
+/* ---------- Upload Queue ---------- */
+const uploadQueue = []
+const failedChunks = []
+let isUploading = false
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const uploadAudioChunk = async ({ blob, index, final }) => {
+  const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'
+  const formData = new FormData()
+  formData.append('audio_chunk', blob, `transcribe_chunk_${index}.${ext}`)
+  formData.append('session_id', sessionId)
+  formData.append('chunk_index', String(index))
+  formData.append('is_final', String(final))
+  
+  await api.post('/transcribe-chunk', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  })
+}
+
+const processQueue = async () => {
+  if (isUploading) return
+  isUploading = true
+  while (uploadQueue.length) {
+    const item = uploadQueue[0]
+    try {
+      await uploadAudioChunk(item)
+      uploadQueue.shift()
+    } catch (err) {
+      item.tries++
+      if (item.tries >= 3) {
+        uploadQueue.shift()
+        failedChunks.push(item)
+        uploadError.value = `Part ${item.index + 1} upload failed.`
+        console.error('Chunk upload error:', err)
+      } else {
+        await sleep(1500 * item.tries)
+      }
+    }
+  }
+  isUploading = false
+}
+
+const enqueueUpload = (blob, index, final) => {
+  uploadQueue.push({ blob, index, final, tries: 0 })
+  processQueue()
+}
+
+/* ---------- Recording Controls ---------- */
+const toggleRecording = async () => {
+  if (isStarting.value) return
+  micError.value = ''
+  uploadError.value = ''
+
+  if (!isRecording.value) {
+    // Start
+    isStarting.value = true
+    try {
+      await buildAudioGraph()
+      mimeType = pickMimeType()
+      sessionId = window.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
+      segmentIndex = 0
+
+      isRecording.value = true
+      isPaused.value = false
+      startedAt = Date.now()
+      totalPausedMs = 0
+      elapsed.value = 0
+      
+      beginSegment(0)
+
+      clearInterval(timerId)
+      timerId = setInterval(() => {
+        if (isPaused.value) return
+        const recordedMs = Date.now() - startedAt - totalPausedMs
+        elapsed.value = Math.floor(recordedMs / 1000)
+        if (recordedMs - segmentStartMs >= SEGMENT_MS) rotateSegment(recordedMs)
+      }, 250)
+    } catch (err) {
+      stopMic()
+      micError.value =
+        err && err.name === 'NotAllowedError'
+          ? 'Microphone access was blocked. Allow it in your browser settings.'
+          : 'Could not start the microphone on this device.'
+    } finally {
+      isStarting.value = false
+    }
+  } else {
+    // Stop & Complete
+    clearInterval(timerId)
+    const recObj = mediaRecorder
+    mediaRecorder = null
+
+    if (recObj && recObj.state !== 'inactive') {
+      recObj.meta.final = true
+      recObj.stop()
+    } else {
+      teardownAudio()
+    }
+
+    isRecording.value = false
+    isPaused.value = false
+    elapsed.value = 0
+  }
+}
+
+const togglePause = () => {
+  if (!isRecording.value || !mediaRecorder) return
+
+  if (isPaused.value) {
+    // Resume
+    totalPausedMs += Date.now() - pauseStartedAt
+    if (mediaRecorder.state === 'paused') mediaRecorder.resume()
+    isPaused.value = false
+  } else {
+    // Pause
+    pauseStartedAt = Date.now()
+    if (mediaRecorder.state === 'recording') mediaRecorder.pause()
+    isPaused.value = true
+  }
+}
+
+/* ---------- Mic Analysis Loop ---------- */
 const analyse = () => {
   if (!analyser || isPaused.value) {
     level.value *= 0.9 
@@ -103,56 +280,6 @@ const analyse = () => {
   }
 }
 
-const toggleRecording = async () => {
-  if (isStarting.value) return
-  micError.value = ''
-
-  if (!isRecording.value) {
-    // Start Recording
-    isStarting.value = true
-    try {
-      await startMic()
-      isRecording.value = true
-      isPaused.value = false
-      startedAt = Date.now()
-      totalPausedSeconds = 0
-      elapsed.value = 0
-      timerId = setInterval(() => {
-        if (!isPaused.value) {
-          elapsed.value = Math.floor((Date.now() - startedAt - totalPausedSeconds) / 1000)
-        }
-      }, 250)
-    } catch (err) {
-      stopMic()
-      micError.value = err && err.name === 'NotAllowedError'
-        ? 'Microphone access was blocked. Allow it in your browser settings.'
-        : 'Could not start the microphone on this device.'
-    } finally {
-      isStarting.value = false
-    }
-  } else {
-    // Stop & Complete Recording session
-    isRecording.value = false
-    isPaused.value = false
-    clearInterval(timerId)
-    stopMic()
-    elapsed.value = 0
-  }
-}
-
-const togglePause = () => {
-  if (!isRecording.value) return
-  if (isPaused.value) {
-    // Resume
-    totalPausedSeconds += (Date.now() - pauseStartedAt)
-    isPaused.value = false
-  } else {
-    // Pause
-    pauseStartedAt = Date.now()
-    isPaused.value = true
-  }
-}
-
 /* ---------- Morphing wave strands ---------- */
 const STRANDS = 14
 const CORE = 9 
@@ -171,7 +298,7 @@ const buildPath = (t, i) => {
 
   const p = i * (0.22 + r0 * 0.2)                        
   const gain = 1 + lv * 1.4                            
-  const base = 52 + r0 * 14 + lv * 8                       
+  const base = 52 + r0 * 14 + lv * 8                     
   const fan = (i - (STRANDS - 1) / 2) * 0.7 * r0 * (1 + lv) 
 
   let d = ''
@@ -218,7 +345,18 @@ onMounted(() => {
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
   clearInterval(timerId)
-  stopMic()
+  if (isRecording.value) {
+    const recObj = mediaRecorder
+    mediaRecorder = null
+    if (recObj && recObj.state !== 'inactive') {
+      recObj.meta.final = true
+      recObj.stop()
+    } else {
+      teardownAudio()
+    }
+  } else {
+    teardownAudio()
+  }
 })
 </script>
 
@@ -261,8 +399,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 1. TOP HEADER SECTION -->
-    <div class="relative z-10 text-left w-full space-y-1 mt-2">
-      <h1 class="text-3xl sm:text-4xl font-extrabold text-lightBlue tracking-tight">
+    <div class="space-y-2 mb-6">
+      <h1 class="text-3xl sm:text-4xl md:text-5xl font-extrabold text-lightBlue tracking-tight lg:pb-4">
         Hello, <span class="text-neonLime">{{ user.name }}</span>
       </h1>
       <p class="text-xs sm:text-sm text-lightBlue/70 font-light">
@@ -341,6 +479,7 @@ onBeforeUnmount(() => {
     <!-- 3. BOTTOM: CONTROLS (HISTORY DRAWER BUTTON + LARGE MIC + PAUSE BUTTON) -->
     <div class="relative z-10 w-full pb-4 flex flex-col items-center">
       <p v-if="micError" class="text-xs text-red-400 text-center pb-3">{{ micError }}</p>
+      <p v-if="uploadError" class="text-xs text-amber-400 text-center pb-3">{{ uploadError }}</p>
 
       <div class="flex items-center gap-4">
         <!-- Left Side: History Drawer Toggle Button -->
@@ -381,7 +520,6 @@ onBeforeUnmount(() => {
           class="w-14 h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-amber-400 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
           :title="isPaused ? 'Resume Recording' : 'Pause Recording'"
         >
-          <!-- Play icon if paused, Pause icon if active -->
           <svg v-if="isPaused" class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
             <path d="M8 5v14l11-7z"></path>
           </svg>

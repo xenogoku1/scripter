@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import api from '@/services/api'
+import TranscriptDetails from '@/components/TranscriptDetails.vue'
 
 defineProps({
   user: Object
@@ -10,27 +11,154 @@ defineProps({
 const isRecording = ref(false)
 const isPaused = ref(false)
 const isStarting = ref(false)
+const isTranscribing = ref(false)
 const micError = ref('')
 const uploadError = ref('')
 const elapsed = ref(0) // seconds recorded
 
-// Side panel drawer state for saved transcripts
+/* ---------- Draft & Saved Transcripts State ---------- */
+const DRAFT_STORAGE_KEY = 'scripter_active_draft'
+const transcriptSegments = ref({}) // { [chunkIndex]: { chunk_index, raw_text, cleaned_script, model_used, is_final } }
+const activeRecordingSeconds = ref(0)
+
+// Side panel drawer & real saved transcripts
 const isDrawerOpen = ref(false)
+const savedTranscripts = ref([])
+const isLoadingTranscripts = ref(false)
+const selectedTranscript = ref(null)
 
-// Mock saved transcripts history
-const savedTranscripts = ref([
-  { id: 1, title: 'YouTube Tech Review Draft', date: 'Today, 2:45 PM', duration: '03:42', preview: 'Welcome back to the channel, today we are looking at...' },
-  { id: 2, title: 'Podcast Episode 14 - AI Trends', date: 'Yesterday', duration: '12:15', preview: 'In this episode we discuss the rapid evolution of...' },
-  { id: 3, title: 'Quick Voice Memo', date: 'Nov 10', duration: '01:05', preview: 'Remember to check the deployment logs on Render...' }
-])
+const formatDuration = (totalSeconds = 0) => {
+  const s = Math.max(0, Math.floor(Number(totalSeconds) || 0))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+  }
+  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+}
 
-const timeLabel = computed(() => {
-  const s = elapsed.value
-  const h = String(Math.floor(s / 3600)).padStart(2, '0')
-  const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0')
-  const sec = String(s % 60).padStart(2, '0')
-  return `${h}:${m}:${sec}`
-})
+const formatRelativeDate = (dateInput) => {
+  if (!dateInput) return ''
+  const target = new Date(dateInput)
+  if (Number.isNaN(target.getTime())) return ''
+
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const startOfTarget = new Date(target.getFullYear(), target.getMonth(), target.getDate())
+  const diffDays = Math.round((startOfToday - startOfTarget) / (1000 * 60 * 60 * 24))
+
+  const timeFormatted = target.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
+  if (diffDays === 0) return `Today, ${timeFormatted}`
+  if (diffDays === 1) return 'Yesterday'
+  return target.toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+
+const timeLabel = () => formatDuration(elapsed.value)
+
+/* ---------- LocalStorage Draft Helpers ---------- */
+const saveDraftToLocalStorage = () => {
+  try {
+    const payload = {
+      sessionId,
+      updatedAt: Date.now(),
+      segments: transcriptSegments.value
+    }
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload))
+  } catch (err) {
+    console.error('Failed to save transcript draft to localStorage:', err)
+  }
+}
+
+const loadDraftFromLocalStorage = () => {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.segments && typeof parsed.segments === 'object') {
+      transcriptSegments.value = parsed.segments
+      if (parsed.sessionId) sessionId = parsed.sessionId
+    }
+  } catch (err) {
+    console.error('Failed to read transcript draft from localStorage:', err)
+  }
+}
+
+const clearDraftStorage = () => {
+  try {
+    localStorage.removeItem(DRAFT_STORAGE_KEY)
+  } catch (err) {
+    console.error('Failed to clear transcript draft from localStorage:', err)
+  }
+}
+
+/* ---------- Supabase Transcripts Persistence ---------- */
+const fetchSavedTranscripts = async () => {
+  isLoadingTranscripts.value = true
+  try {
+    const res = await api.getTranscripts()
+    savedTranscripts.value = res?.data?.transcripts || []
+  } catch (err) {
+    console.error('Failed to load transcripts from Supabase:', err)
+  } finally {
+    isLoadingTranscripts.value = false
+  }
+}
+
+const persistCompletedTranscript = async (durationSec) => {
+  const ordered = Object.values(transcriptSegments.value).sort((a, b) => a.chunk_index - b.chunk_index)
+  const cleanedText = ordered
+    .map((s) => (s.cleaned_script || s.raw_text || '').trim())
+    .filter(Boolean)
+    .join('\n\n')
+  const rawText = ordered
+    .map((s) => (s.raw_text || '').trim())
+    .filter(Boolean)
+    .join('\n\n')
+
+  if (!cleanedText && !rawText) {
+    transcriptSegments.value = {}
+    clearDraftStorage()
+    isTranscribing.value = false
+    return
+  }
+
+  const nowLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const title = `Transcript · ${nowLabel}`
+
+  try {
+    const res = await api.createTranscript({
+      session_id: sessionId,
+      title,
+      cleaned_text: cleanedText,
+      raw_text: rawText,
+      duration_seconds: durationSec
+    })
+    const created = res?.data?.transcript
+    if (created) {
+      savedTranscripts.value = [created, ...savedTranscripts.value]
+      isDrawerOpen.value = false
+      selectedTranscript.value = created
+    }
+  } catch (err) {
+    console.error('Failed to save transcript to Supabase:', err)
+    uploadError.value = 'Transcribed, but failed to save to Supabase.'
+  } finally {
+    transcriptSegments.value = {}
+    clearDraftStorage()
+    isTranscribing.value = false
+  }
+}
+
+const handleTranscriptUpdated = (updated) => {
+  savedTranscripts.value = savedTranscripts.value.map((item) =>
+    item.id === updated.id ? updated : item
+  )
+  if (selectedTranscript.value?.id === updated.id) {
+    selectedTranscript.value = updated
+  }
+}
 
 /* ---------- Config ---------- */
 const SEGMENT_MS = 5 * 60 * 1000 // a new self-contained audio file every 5 minutes
@@ -55,9 +183,9 @@ let startedAt = 0
 let totalPausedMs = 0
 let pauseStartedAt = 0
 
-const level = ref(0) 
-const pitch = ref(0) 
-const rec = ref(0)   
+const level = ref(0)
+const pitch = ref(0)
+const rec = ref(0)
 
 const pickMimeType = () => {
   const options = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
@@ -108,8 +236,10 @@ const beginSegment = (startMs) => {
     const { index, final, chunks } = recObj.meta
     if (chunks.length) {
       enqueueUpload(new Blob(chunks, { type: recObj.mimeType || mimeType }), index, final)
+    } else if (final) {
+      persistCompletedTranscript(activeRecordingSeconds.value)
+      teardownAudio()
     }
-    if (final) teardownAudio()
   }
 
   recObj.start()
@@ -136,10 +266,27 @@ const uploadAudioChunk = async ({ blob, index, final }) => {
   formData.append('session_id', sessionId)
   formData.append('chunk_index', String(index))
   formData.append('is_final', String(final))
-  
-  await api.post('/transcribe-chunk', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
-  })
+
+  const response = await api.transcribeChunk(formData)
+  const data = response?.data ?? response
+
+  if (data) {
+    const idx = data.chunk_index ?? index
+    transcriptSegments.value = {
+      ...transcriptSegments.value,
+      [idx]: {
+        chunk_index: idx,
+        raw_text: data.raw_text || '',
+        cleaned_script: data.cleaned_script || '',
+        model_used: data.model_used || '',
+        is_final: Boolean(data.is_final ?? final)
+      }
+    }
+
+    if (!final) {
+      saveDraftToLocalStorage()
+    }
+  }
 }
 
 const processQueue = async () => {
@@ -150,12 +297,16 @@ const processQueue = async () => {
     try {
       await uploadAudioChunk(item)
       uploadQueue.shift()
+      if (item.final && uploadQueue.length === 0) {
+        await persistCompletedTranscript(activeRecordingSeconds.value)
+      }
     } catch (err) {
       item.tries++
       if (item.tries >= 3) {
         uploadQueue.shift()
         failedChunks.push(item)
         uploadError.value = `Part ${item.index + 1} upload failed.`
+        isTranscribing.value = false
         console.error('Chunk upload error:', err)
       } else {
         await sleep(1500 * item.tries)
@@ -166,6 +317,9 @@ const processQueue = async () => {
 }
 
 const enqueueUpload = (blob, index, final) => {
+  if (final) {
+    isTranscribing.value = true
+  }
   uploadQueue.push({ blob, index, final, tries: 0 })
   processQueue()
 }
@@ -177,7 +331,11 @@ const toggleRecording = async () => {
   uploadError.value = ''
 
   if (!isRecording.value) {
-    // Start
+    // Start fresh active recording session
+    transcriptSegments.value = {}
+    clearDraftStorage()
+    activeRecordingSeconds.value = 0
+    isTranscribing.value = false
     isStarting.value = true
     try {
       await buildAudioGraph()
@@ -190,18 +348,20 @@ const toggleRecording = async () => {
       startedAt = Date.now()
       totalPausedMs = 0
       elapsed.value = 0
-      
+
       beginSegment(0)
 
       clearInterval(timerId)
       timerId = setInterval(() => {
         if (isPaused.value) return
         const recordedMs = Date.now() - startedAt - totalPausedMs
-        elapsed.value = Math.floor(recordedMs / 1000)
+        const sec = Math.floor(recordedMs / 1000)
+        elapsed.value = sec
+        activeRecordingSeconds.value = sec
         if (recordedMs - segmentStartMs >= SEGMENT_MS) rotateSegment(recordedMs)
       }, 250)
     } catch (err) {
-      stopMic()
+      teardownAudio()
       micError.value =
         err && err.name === 'NotAllowedError'
           ? 'Microphone access was blocked. Allow it in your browser settings.'
@@ -214,11 +374,13 @@ const toggleRecording = async () => {
     clearInterval(timerId)
     const recObj = mediaRecorder
     mediaRecorder = null
+    isTranscribing.value = true
 
     if (recObj && recObj.state !== 'inactive') {
       recObj.meta.final = true
       recObj.stop()
     } else {
+      await persistCompletedTranscript(activeRecordingSeconds.value)
       teardownAudio()
     }
 
@@ -247,7 +409,7 @@ const togglePause = () => {
 /* ---------- Mic Analysis Loop ---------- */
 const analyse = () => {
   if (!analyser || isPaused.value) {
-    level.value *= 0.9 
+    level.value *= 0.9
     return
   }
 
@@ -282,7 +444,7 @@ const analyse = () => {
 
 /* ---------- Morphing wave strands ---------- */
 const STRANDS = 14
-const CORE = 9 
+const CORE = 9
 const POINTS = 120
 const strands = ref(Array.from({ length: STRANDS }, () => ''))
 
@@ -296,10 +458,10 @@ const buildPath = (t, i) => {
   const lv = level.value
   const pt = pitch.value
 
-  const p = i * (0.22 + r0 * 0.2)                        
-  const gain = 1 + lv * 1.4                            
-  const base = 52 + r0 * 14 + lv * 8                     
-  const fan = (i - (STRANDS - 1) / 2) * 0.7 * r0 * (1 + lv) 
+  const p = i * (0.22 + r0 * 0.2)
+  const gain = 1 + lv * 1.4
+  const base = 52 + r0 * 14 + lv * 8
+  const fan = (i - (STRANDS - 1) / 2) * 0.7 * r0 * (1 + lv)
 
   let d = ''
   for (let n = 0; n <= POINTS; n++) {
@@ -308,7 +470,7 @@ const buildPath = (t, i) => {
       base +
       fan +
       gain *
-        (7 * ((1 - pt) * Math.sin(4 * a + t + p) + pt * Math.sin(6 * a - t * 1.2 + p)) + 
+        (7 * ((1 - pt) * Math.sin(4 * a + t + p) + pt * Math.sin(6 * a - t * 1.2 + p)) +
           5 * Math.sin(3 * a - t * 1.3 + p * 1.5) +
           4 * Math.sin(2 * a + t * 0.7 - p))
     d += `${n ? 'L' : 'M'}${(100 + r * Math.cos(a)).toFixed(1)},${(100 + r * Math.sin(a)).toFixed(1)}`
@@ -336,6 +498,8 @@ const frame = (now) => {
 }
 
 onMounted(() => {
+  loadDraftFromLocalStorage()
+  fetchSavedTranscripts()
   render()
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
   last = performance.now()
@@ -364,44 +528,72 @@ onBeforeUnmount(() => {
   <div class="flex-1 flex flex-col justify-between items-center max-w-md mx-auto w-full py-6 px-4 relative">
 
     <!-- SIDE PANEL DRAWER FOR SAVED TRANSCRIPTS -->
-    <div v-if="isDrawerOpen" class="fixed inset-0 z-50 flex">
+    <div v-if="isDrawerOpen" class="fixed inset-0 z-40 flex">
       <!-- Backdrop -->
       <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
-      
+
       <!-- Drawer Content -->
       <div class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full">
         <div class="flex items-center justify-between pb-4 border-b border-lightBlue/10">
           <h3 class="font-bold text-sm text-lightBlue flex items-center gap-2">
             <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
             </svg>
             Saved Transcripts
           </h3>
           <button @click="isDrawerOpen = false" class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
         </div>
 
         <!-- List of Transcripts -->
         <div class="flex-1 overflow-y-auto py-4 space-y-3">
-          <div v-for="item in savedTranscripts" :key="item.id" class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
+          <p v-if="isLoadingTranscripts" class="text-xs text-lightBlue/50 text-center py-6">
+            Loading transcripts...
+          </p>
+          <p v-else-if="!savedTranscripts.length" class="text-xs text-lightBlue/50 text-center py-6">
+            No saved transcripts yet. Finish a recording to save one here.
+          </p>
+          <div
+            v-for="item in savedTranscripts"
+            :key="item.id"
+            @click="selectedTranscript = item; isDrawerOpen = false"
+            class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group"
+          >
             <div class="flex items-center justify-between mb-1">
-              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors">{{ item.title }}</h4>
-              <span class="text-[10px] font-mono text-neonLime">{{ item.duration }}</span>
+              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-2">
+                {{ item.title }}
+              </h4>
+              <span class="text-[10px] font-mono text-neonLime shrink-0">
+                {{ formatDuration(item.duration_seconds) }}
+              </span>
             </div>
-            <p class="text-[11px] text-lightBlue/60 line-clamp-2 mb-2">{{ item.preview }}</p>
-            <span class="text-[9px] text-lightBlue/40">{{ item.date }}</span>
+            <p class="text-[11px] text-lightBlue/60 line-clamp-2 mb-2">
+              {{ item.cleaned_text || item.raw_text }}
+            </p>
+            <span class="text-[9px] text-lightBlue/40">
+              {{ formatRelativeDate(item.created_at) }}
+            </span>
           </div>
         </div>
       </div>
     </div>
 
+    <!-- SAVED TRANSCRIPT DETAIL VIEW -->
+    <TranscriptDetails
+      :transcript="selectedTranscript"
+      :format-duration="formatDuration"
+      :format-relative-date="formatRelativeDate"
+      @close="selectedTranscript = null"
+      @updated="handleTranscriptUpdated"
+    />
+
     <!-- 1. TOP HEADER SECTION -->
     <div class="space-y-2 mb-6">
       <h1 class="text-3xl sm:text-4xl md:text-5xl font-extrabold text-lightBlue tracking-tight lg:pb-4">
-        Hello, <span class="text-neonLime">{{ user.name }}</span>
+        Hello, <span class="text-neonLime">{{ user?.name }}</span>
       </h1>
       <p class="text-xs sm:text-sm text-lightBlue/70 font-light">
         What shall we record today? Save time with smart voice transcription.
@@ -470,7 +662,7 @@ onBeforeUnmount(() => {
           {{ isPaused ? 'Recording paused' : 'Capturing audio' }}
         </p>
         <p class="mt-1 font-mono tabular-nums text-sm sm:text-base text-neonLime tracking-widest">
-          {{ timeLabel }}
+          {{ timeLabel() }}
         </p>
       </div>
 
@@ -480,6 +672,9 @@ onBeforeUnmount(() => {
     <div class="relative z-10 w-full pb-4 flex flex-col items-center">
       <p v-if="micError" class="text-xs text-red-400 text-center pb-3">{{ micError }}</p>
       <p v-if="uploadError" class="text-xs text-amber-400 text-center pb-3">{{ uploadError }}</p>
+      <p v-if="isTranscribing" class="text-xs text-neonLime text-center pb-3">
+        Finishing transcription & saving...
+      </p>
 
       <div class="flex items-center gap-4">
         <!-- Left Side: History Drawer Toggle Button -->
@@ -489,7 +684,7 @@ onBeforeUnmount(() => {
           title="View Saved Transcripts"
         >
           <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
           </svg>
         </button>
 
@@ -506,10 +701,9 @@ onBeforeUnmount(() => {
           :title="isRecording ? 'Stop Recording' : 'Start Recording'"
         >
           <svg class="w-8 h-8 transition-transform duration-200 group-hover:scale-110" fill="currentColor" viewBox="0 0 24 24">
-            <path v-if="!isRecording" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"></path>
-            <path v-if="!isRecording" d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"></path>
-            <!-- Stop Square when recording active -->
-            <rect v-if="isRecording" x="7" y="7" width="10" height="10" rx="2"></rect>
+            <path v-if="!isRecording" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" />
+            <path v-if="!isRecording" d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
+            <rect v-if="isRecording" x="7" y="7" width="10" height="10" rx="2" />
           </svg>
         </button>
 
@@ -521,10 +715,10 @@ onBeforeUnmount(() => {
           :title="isPaused ? 'Resume Recording' : 'Pause Recording'"
         >
           <svg v-if="isPaused" class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
-            <path d="M8 5v14l11-7z"></path>
+            <path d="M8 5v14l11-7z" />
           </svg>
           <svg v-else class="w-5 h-5 text-lightBlue/80 group-hover:text-amber-400" fill="currentColor" viewBox="0 0 24 24">
-            <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path>
+            <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
           </svg>
         </button>
       </div>

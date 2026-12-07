@@ -1,0 +1,91 @@
+SCRIPTER - PROJECT OVERVIEW
+===========================
+
+WHAT IT IS
+----------
+Scripter is a voice-first writing tool for people who make scripts, videos and other
+spoken content. Instead of sitting down and typing a script from scratch, you simply
+talk into your microphone. Scripter listens, turns your words into text, cleans up the
+natural messiness of speech, and gives you back something that reads like a proper
+script rather than a raw voice transcript. It also has a separate studio recorder for
+people who just want clean audio - for example a podcast intro, a voice note or a
+video voiceover - with background noise reduction and audio enhancement applied while
+you record.
+
+THE PROBLEM
+-----------
+Talking is much faster and more natural than typing, but raw speech-to-text is rarely
+usable as-is. People repeat themselves, start sentences they never finish, say "um"
+and "uh", correct themselves halfway through, and of course speech-to-text adds no
+punctuation or paragraph breaks. Editing all of that by hand takes nearly as long as
+writing the script in the first place. At the same time, recording audio on a laptop
+or in a noisy room usually picks up fans, traffic, keyboard clicks and echo, which
+makes the final audio sound unprofessional.
+
+WHAT THE TOOL DOES
+------------------
+Voice-to-script:
+  - Records your microphone in the browser and splits long sessions into manageable
+    five-minute chunks so nothing is lost if a chunk fails.
+  - Sends each chunk to Groq's Whisper speech-to-text model to get the raw words.
+  - Passes the raw text through a Groq text model with a carefully written set of
+    rules: remove hesitation noises, stutters, accidental repeats, false starts and
+    self-corrections, but keep repetition and pauses that were clearly intentional
+    for emphasis, rhythm or humour.
+  - Adds punctuation and paragraph breaks so the result reads naturally, without
+    inventing new facts, reordering ideas or changing the speaker's wording.
+  - Tries several cleanup models in order, so a rate limit on one model does not
+    stop the whole recording.
+
+Studio audio recorder:
+  - Records clean audio directly in the browser.
+  - Uses the browser's echo cancellation and noise suppression to reduce background
+    noise while recording.
+  - Optional enhancer that removes low-frequency rumble, evens out loud and quiet
+    parts with a compressor, and lifts the overall level slightly.
+  - Live audio visualiser, pause/resume controls, and complete playable files for
+    each recording segment.
+
+Accounts and storage:
+  - Email/password and Google sign-in through Supabase Auth.
+  - User profiles and saved scripts/notes backed by Supabase Postgres.
+
+
+
+HOW IT WORKS (the simple version)
+---------------------------------
+You press record in the website. The browser captures your microphone and sends each
+finished chunk to the Python backend. The backend checks the file, transcribes it with
+Groq Whisper, then asks a Groq text model to clean the transcript using strict editing
+instructions. The cleaned text is returned and shown in the workspace, where you can
+keep recording or edit it yourself. The separate studio tab records audio with noise
+filters applied in the browser before the file is saved or played back.
+
+TECH STACK
+----------
+Frontend:
+  - Vue 3 (Composition API, plain JavaScript, no TypeScript)
+  - Vue Router for page navigation
+  - Vite for development and production builds
+  - Tailwind CSS v4 with PostCSS and Autoprefixer for styling
+  - axios for talking to the backend
+  - @supabase/supabase-js for authentication and database access
+  - pnpm as the package manager
+
+Backend:
+  - Python with FastAPI
+  - Groq Python SDK for speech-to-text and transcript cleanup
+  - Supabase Python client for database/auth operations
+  - Pydantic schemas for request and response validation
+  - python-dotenv for environment variables
+  - Uvicorn as the ASGI server
+
+AI services:
+  - Groq: Whisper Large v3 Turbo for transcription; GPT-OSS 120B, Qwen3.8 27B and
+    GPT-OSS 20B as fallback cleanup models
+  - Google Gemini: planned as an extra formatting/polish model, not yet implemented
+
+Database and hosting:
+  - Supabase (Postgres) for accounts and stored scripts/notes
+  - Vercel for the frontend, with SPA rewrites configured in vercel.json
+in production

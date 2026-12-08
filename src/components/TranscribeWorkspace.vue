@@ -528,7 +528,7 @@ onBeforeUnmount(() => {
   <div class="flex-1 flex flex-col justify-between items-center max-w-md mx-auto w-full py-6 px-4 relative">
 
     <!-- SIDE PANEL DRAWER FOR SAVED TRANSCRIPTS -->
-    <div v-if="isDrawerOpen" class="fixed inset-0 z-40 flex">
+    <div v-if="isDrawerOpen" class="fixed inset-0 z-60 flex">
       <!-- Backdrop -->
       <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
 

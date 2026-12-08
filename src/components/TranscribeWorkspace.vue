@@ -470,16 +470,56 @@ const buildPath = (t, i) => {
       base +
       fan +
       gain *
-        (7 * ((1 - pt) * Math.sin(4 * a + t + p) + pt * Math.sin(6 * a - t * 1.2 + p)) +
-          5 * Math.sin(3 * a - t * 1.3 + p * 1.5) +
-          4 * Math.sin(2 * a + t * 0.7 - p))
+      (7 * ((1 - pt) * Math.sin(4 * a + t + p) + pt * Math.sin(6 * a - t * 1.2 + p)) +
+        5 * Math.sin(3 * a - t * 1.3 + p * 1.5) +
+        4 * Math.sin(2 * a + t * 0.7 - p))
     d += `${n ? 'L' : 'M'}${(100 + r * Math.cos(a)).toFixed(1)},${(100 + r * Math.sin(a)).toFixed(1)}`
   }
   return d + 'Z'
 }
 
+/* ---------- Processing wave (shown after stop, while transcribing) ---------- */
+const WAVES = 8
+const WAVE_POINTS = 90
+const waves = ref(Array.from({ length: WAVES }, () => ''))
+const proc = ref(0) // 0 = ring visible, 1 = wave visible
+let wt = 0
+
+const buildWave = (t, i) => {
+  const ph = i * 0.55
+  const pulse = 1 + 0.18 * Math.sin(t * 3)
+  const strandScale = i % 2 ? 1 : 0.8
+
+  let d = ''
+  for (let n = 0; n <= WAVE_POINTS; n++) {
+    const u = n / WAVE_POINTS
+    const x = u * 200
+    // tapers to nothing at both ends, like the reference
+    const bell = Math.pow(Math.sin(Math.PI * u), 1.6)
+    // speech-like loud/quiet pockets that drift
+    const pockets = 0.55 + 0.45 * Math.abs(Math.sin(u * 7 - t * 0.9 + i * 0.2))
+    const amp = 36 * bell * pockets * pulse * strandScale
+
+    const y =
+      100 +
+      amp *
+        (0.6 * Math.sin(u * 22 - t * 2.2 + ph) +
+          0.4 * Math.sin(u * 13 + t * 1.5 - ph * 1.3))
+
+    d += `${n ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`
+  }
+  return d
+}
+
+const renderWave = () => {
+  waves.value = waves.value.map((_, i) => buildWave(wt, i))
+}
+
 const render = () => {
-  strands.value = strands.value.map((_, i) => buildPath(t, i))
+  if (proc.value < 0.99) {
+    strands.value = strands.value.map((_, i) => buildPath(t, i))
+  }
+  if (proc.value > 0.01) renderWave()
 }
 
 const frame = (now) => {
@@ -488,10 +528,12 @@ const frame = (now) => {
 
   analyse()
   rec.value += ((isRecording.value && !isPaused.value ? 1 : 0) - rec.value) * 0.05
+  proc.value += ((isTranscribing.value ? 1 : 0) - proc.value) * 0.06
 
   const target = 0.4 + rec.value * 0.5 + level.value * 1.8
   speed += (target - speed) * 0.08
   t += dt * speed
+  wt += dt * 1.3
 
   render()
   raf = requestAnimationFrame(frame)
@@ -528,67 +570,66 @@ onBeforeUnmount(() => {
   <div class="flex-1 flex flex-col justify-between items-center max-w-md mx-auto w-full py-6 px-4 relative">
 
     <!-- SIDE PANEL DRAWER FOR SAVED TRANSCRIPTS -->
-    <div v-if="isDrawerOpen" class="fixed inset-0 z-60 flex">
-      <!-- Backdrop -->
-      <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
-
-      <!-- Drawer Content -->
-      <div class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full">
-        <div class="flex items-center justify-between pb-4 border-b border-lightBlue/10">
-          <h3 class="font-bold text-sm text-lightBlue flex items-center gap-2">
-            <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-            </svg>
-            Saved Transcripts
-          </h3>
-          <button @click="isDrawerOpen = false" class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
+    <Teleport to="body">
+      <div v-if="isDrawerOpen" class="fixed inset-0 z-[100] flex h-dvh">
+        <!-- Backdrop -->
+        <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity">
         </div>
 
-        <!-- List of Transcripts -->
-        <div class="flex-1 overflow-y-auto py-4 space-y-3">
-          <p v-if="isLoadingTranscripts" class="text-xs text-lightBlue/50 text-center py-6">
-            Loading transcripts...
-          </p>
-          <p v-else-if="!savedTranscripts.length" class="text-xs text-lightBlue/50 text-center py-6">
-            No saved transcripts yet. Finish a recording to save one here.
-          </p>
-          <div
-            v-for="item in savedTranscripts"
-            :key="item.id"
-            @click="selectedTranscript = item; isDrawerOpen = false"
-            class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group"
-          >
-            <div class="flex items-center justify-between mb-1">
-              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-2">
-                {{ item.title }}
-              </h4>
-              <span class="text-[10px] font-mono text-neonLime shrink-0">
-                {{ formatDuration(item.duration_seconds) }}
+        <!-- Drawer Content -->
+        <div
+          class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full">
+          <div class="flex items-center justify-between pb-4 border-b border-lightBlue/10">
+            <h3 class="font-bold text-sm text-lightBlue flex items-center gap-2">
+              <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+              </svg>
+              Saved Transcripts
+            </h3>
+            <button @click="isDrawerOpen = false"
+              class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <!-- List of Transcripts -->
+          <div class="flex-1 overflow-y-auto py-4 space-y-3">
+            <p v-if="isLoadingTranscripts" class="text-xs text-lightBlue/50 text-center py-6">
+              Loading transcripts...
+            </p>
+            <p v-else-if="!savedTranscripts.length" class="text-xs text-lightBlue/50 text-center py-6">
+              No saved transcripts yet. Finish a recording to save one here.
+            </p>
+            <div v-for="item in savedTranscripts" :key="item.id"
+              @click="selectedTranscript = item; isDrawerOpen = false"
+              class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
+              <div class="flex items-center justify-between mb-1">
+                <h4
+                  class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-2">
+                  {{ item.title }}
+                </h4>
+                <span class="text-[10px] font-mono text-neonLime shrink-0">
+                  {{ formatDuration(item.duration_seconds) }}
+                </span>
+              </div>
+              <p class="text-[11px] text-lightBlue/60 line-clamp-2 mb-2">
+                {{ item.cleaned_text || item.raw_text }}
+              </p>
+              <span class="text-[9px] text-lightBlue/40">
+                {{ formatRelativeDate(item.created_at) }}
               </span>
             </div>
-            <p class="text-[11px] text-lightBlue/60 line-clamp-2 mb-2">
-              {{ item.cleaned_text || item.raw_text }}
-            </p>
-            <span class="text-[9px] text-lightBlue/40">
-              {{ formatRelativeDate(item.created_at) }}
-            </span>
           </div>
         </div>
       </div>
-    </div>
-
+    </Teleport>
     <!-- SAVED TRANSCRIPT DETAIL VIEW -->
-    <TranscriptDetails
-      :transcript="selectedTranscript"
-      :format-duration="formatDuration"
-      :format-relative-date="formatRelativeDate"
-      @close="selectedTranscript = null"
-      @updated="handleTranscriptUpdated"
-    />
+    <TranscriptDetails :transcript="selectedTranscript" :format-duration="formatDuration"
+      :format-relative-date="formatRelativeDate" @close="selectedTranscript = null"
+      @updated="handleTranscriptUpdated" />
 
     <!-- 1. TOP HEADER SECTION -->
     <div class="space-y-2 mb-6">
@@ -604,16 +645,14 @@ onBeforeUnmount(() => {
     <div class="relative w-full max-w-[358px] sm:max-w-[403px] aspect-square flex items-center justify-center my-auto">
 
       <!-- Ambient Glow Backdrop -->
-      <div
-        class="absolute inset-0 rounded-full filter blur-3xl bg-neonLime pointer-events-none"
-        :style="{
-          transform: `scale(${1 + rec * 0.25 + level * 0.35})`,
-          opacity: 0.2 + rec * 0.12 + level * 0.25
-        }"
-      ></div>
+      <div class="absolute inset-0 rounded-full filter blur-3xl bg-neonLime pointer-events-none" :style="{
+        transform: `scale(${1 + rec * 0.25 + level * 0.35})`,
+        opacity: (0.2 + rec * 0.12 + level * 0.25) * (1 - proc)
+      }"></div>
 
-      <!-- Multi-strand morphing ribbon ring -->
-      <svg viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+      <!-- Multi-strand morphing ribbon ring (fades out after stop) -->
+      <svg viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none"
+        :style="{ opacity: 1 - proc }">
         <defs>
           <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" style="stop-color: var(--light-blue); transition: stop-color 0.4s ease" />
@@ -626,37 +665,54 @@ onBeforeUnmount(() => {
         </defs>
 
         <g filter="url(#glowSoft)" opacity="0.85">
-          <path
-            v-for="(d, i) in strands"
-            :key="'g' + i"
-            :d="d"
-            fill="none"
-            stroke="url(#ringGrad)"
-            :stroke-width="3 + rec * 1.5"
-            :opacity="i < CORE ? 1 : rec"
-          />
+          <path v-for="(d, i) in strands" :key="'g' + i" :d="d" fill="none" stroke="url(#ringGrad)"
+            :stroke-width="3 + rec * 1.5" :opacity="i < CORE ? 1 : rec" />
         </g>
 
         <g style="mix-blend-mode: screen">
-          <path
-            v-for="(d, i) in strands"
-            :key="'s' + i"
-            :d="d"
-            fill="none"
-            stroke="url(#ringGrad)"
-            :stroke-width="i % 3 === 0 ? 1.1 : 0.6"
-            :opacity="(0.35 + (i % 4) * 0.18) * (i < CORE ? 1 : rec)"
-          />
+          <path v-for="(d, i) in strands" :key="'s' + i" :d="d" fill="none" stroke="url(#ringGrad)"
+            :stroke-width="i % 3 === 0 ? 1.1 : 0.6" :opacity="(0.35 + (i % 4) * 0.18) * (i < CORE ? 1 : rec)" />
         </g>
       </svg>
 
+      <!-- Processing waveform (fades in after stop, while transcribing) -->
+      <svg viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none"
+        :style="{ opacity: proc }">
+        <defs>
+          <!-- one continuous gradient across the whole wave -->
+          <linearGradient id="waveGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="200" y2="0">
+            <stop offset="0%" style="stop-color: var(--app-blue)" />
+            <stop offset="50%" style="stop-color: var(--light-blue)" />
+            <stop offset="100%" style="stop-color: var(--app-blue)" />
+          </linearGradient>
+          <filter id="waveGlow" x="-20%" y="-50%" width="140%" height="200%">
+            <feGaussianBlur stdDeviation="4" />
+          </filter>
+        </defs>
+
+        <g filter="url(#waveGlow)" opacity="0.8">
+          <path v-for="(d, i) in waves" :key="'wg' + i" :d="d" fill="none" stroke="url(#waveGrad)"
+            stroke-width="3" />
+        </g>
+        <g style="mix-blend-mode: screen">
+          <path v-for="(d, i) in waves" :key="'ws' + i" :d="d" fill="none" stroke="url(#waveGrad)"
+            :stroke-width="i % 3 === 0 ? 1.1 : 0.6" :opacity="0.4 + (i % 4) * 0.15" />
+        </g>
+      </svg>
+
+      <!-- Timer above the playhead (after stop) -->
+      <div class="absolute inset-x-0 top-[14%] flex justify-center pointer-events-none"
+        :style="{ opacity: proc }">
+        <p class="font-mono tabular-nums text-xs sm:text-sm text-neonLime tracking-widest">
+          {{ formatDuration(activeRecordingSeconds) }}
+        </p>
+      </div>
+
       <!-- Center: capturing audio + timer -->
-      <div
-        :class="[
-          'absolute inset-0 flex flex-col items-center justify-center pointer-events-none transition-opacity duration-500',
-          isRecording ? 'opacity-100' : 'opacity-0'
-        ]"
-      >
+      <div :class="[
+        'absolute inset-0 flex flex-col items-center justify-center pointer-events-none transition-opacity duration-500',
+        isRecording ? 'opacity-100' : 'opacity-0'
+      ]">
         <p class="flex items-center gap-2 text-lg sm:text-xl font-semibold text-lightBlue tracking-tight">
           <span :class="['w-2 h-2 rounded-full', isPaused ? 'bg-amber-400' : 'bg-neonLime animate-pulse']"></span>
           {{ isPaused ? 'Recording paused' : 'Capturing audio' }}
@@ -678,46 +734,42 @@ onBeforeUnmount(() => {
 
       <div class="flex items-center gap-4">
         <!-- Left Side: History Drawer Toggle Button -->
-        <button
-          @click="isDrawerOpen = true"
+        <button @click="isDrawerOpen = true"
           class="w-14 h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
-          title="View Saved Transcripts"
-        >
-          <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+          title="View Saved Transcripts">
+          <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none"
+            stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round"
+              d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
           </svg>
         </button>
 
         <!-- Center: Large Prominent Circular Mic / Stop Button -->
-        <button
-          @click="toggleRecording"
-          :disabled="isStarting"
-          :class="[
-            'w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-all duration-300 group border disabled:opacity-60',
-            isRecording
-              ? 'bg-red-500 border-red-400 text-white shadow-red-500/40 scale-105'
-              : 'bg-neonLime border-neonLime/50 text-darkBgEnd shadow-neonLime/20 hover:scale-105'
-          ]"
-          :title="isRecording ? 'Stop Recording' : 'Start Recording'"
-        >
-          <svg class="w-8 h-8 transition-transform duration-200 group-hover:scale-110" fill="currentColor" viewBox="0 0 24 24">
-            <path v-if="!isRecording" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" />
-            <path v-if="!isRecording" d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
+        <button @click="toggleRecording" :disabled="isStarting" :class="[
+          'w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-all duration-300 group border disabled:opacity-60',
+          isRecording
+            ? 'bg-red-500 border-red-400 text-white shadow-red-500/40 scale-105'
+            : 'bg-neonLime border-neonLime/50 text-darkBgEnd shadow-neonLime/20 hover:scale-105'
+        ]" :title="isRecording ? 'Stop Recording' : 'Start Recording'">
+          <svg class="w-8 h-8 transition-transform duration-200 group-hover:scale-110" fill="currentColor"
+            viewBox="0 0 24 24">
+            <path v-if="!isRecording"
+              d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" />
+            <path v-if="!isRecording"
+              d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
             <rect v-if="isRecording" x="7" y="7" width="10" height="10" rx="2" />
           </svg>
         </button>
 
         <!-- Right Side: Pause / Resume Button (Only visible while recording) -->
-        <button
-          v-if="isRecording"
-          @click="togglePause"
+        <button v-if="isRecording" @click="togglePause"
           class="w-14 h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-amber-400 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
-          :title="isPaused ? 'Resume Recording' : 'Pause Recording'"
-        >
+          :title="isPaused ? 'Resume Recording' : 'Pause Recording'">
           <svg v-if="isPaused" class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
             <path d="M8 5v14l11-7z" />
           </svg>
-          <svg v-else class="w-5 h-5 text-lightBlue/80 group-hover:text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+          <svg v-else class="w-5 h-5 text-lightBlue/80 group-hover:text-amber-400" fill="currentColor"
+            viewBox="0 0 24 24">
             <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
           </svg>
         </button>

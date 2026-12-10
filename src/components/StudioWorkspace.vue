@@ -1,6 +1,8 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import api from '@/services/api'
+import { supabase } from '@/services/supabase' 
+import CleanedAudioModal from '@/components/CleanedAudioModal.vue'
 
 defineProps({
   user: Object
@@ -9,23 +11,92 @@ defineProps({
 const isRecording = ref(false)
 const isPaused = ref(false)
 const isStarting = ref(false)
+const isEnhancing = ref(false)
 const micError = ref('')
 const uploadError = ref('')
 const noiseRemoval = ref(true)
 const audioEnhancer = ref(true)
 
-// Side panel drawer state for saved raw audio clips
+const fileInputRef = ref(null)
+
+// Side panel drawer state for cleaned audio clips only
 const isDrawerOpen = ref(false)
+const savedCleanedTracks = ref([])
 
-// Mock saved audio clips history
-const savedAudioClips = ref([
-  { id: 1, title: 'Studio Master - Voiceover Take 1', date: 'Today, 3:15 PM', duration: '04:20', size: '4.2 MB' },
-  { id: 2, title: 'Podcast Intro Track Clean', date: 'Yesterday', duration: '01:45', size: '1.8 MB' },
-  { id: 3, title: 'Commercial Raw Stem', date: 'Nov 08', duration: '02:50', size: '2.9 MB' }
-])
+// Modal state for auto-opening cleaned audio details
+const isDetailsModalOpen = ref(false)
+const activeCleanedTrack = ref(null)
 
-/* ---------- Config ---------- */
-const SEGMENT_MS = 5 * 60 * 1000 // a new, self-contained audio file every 5 minutes of recorded time
+/* ---------- Naming helper: e.g. "ebola.m4a" -> "ebola_cleaned" ---------- */
+const buildCleanedBaseName = (rawName = 'studio_take') => {
+  const cleanedRaw = String(rawName).trim() || 'studio_take'
+  const withoutExt = cleanedRaw.replace(/\.[^/.]+$/, '') || 'studio_take'
+  return withoutExt.endsWith('_cleaned') ? withoutExt : `${withoutExt}_cleaned`
+}
+
+const openCleanedTrackModal = (track) => {
+  activeCleanedTrack.value = track
+  isDetailsModalOpen.value = true
+}
+
+const handleTrackDeleted = (deletedPath) => {
+  savedCleanedTracks.value = savedCleanedTracks.value.filter(
+    (item) => item.storagePath !== deletedPath
+  )
+  if (activeCleanedTrack.value?.storagePath === deletedPath) {
+    activeCleanedTrack.value = null
+  }
+}
+
+/* ---------- Send single audio file/recording to /studio/enhance ---------- */
+const submitForEnhancement = async (fileOrBlob, originalFilename) => {
+  if (!fileOrBlob || isEnhancing.value) return
+  uploadError.value = ''
+  isEnhancing.value = true
+
+  const cleanedName = buildCleanedBaseName(originalFilename)
+  const formData = new FormData()
+  formData.append('audio_file', fileOrBlob, originalFilename)
+  formData.append('title', cleanedName)
+
+  try {
+    const { data } = await api.enhanceStudioAudio(formData)
+
+    const cleanedItem = {
+      id: data.production_uuid || `${Date.now()}`,
+      title: cleanedName,
+      cleanedName,
+      downloadUrl: data.download_url,
+      storagePath: data.storage_path,
+      productionUuid: data.production_uuid,
+      createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    }
+
+    // Store ONLY the cleaned track (never store original audio)
+    savedCleanedTracks.value.unshift(cleanedItem)
+    openCleanedTrackModal(cleanedItem)
+  } catch (err) {
+    console.error('Studio enhancement error:', err)
+    uploadError.value =
+      err?.response?.data?.detail ||
+      err?.message ||
+      'Could not enhance audio.'
+  } finally {
+    isEnhancing.value = false
+  }
+}
+
+const triggerFilePicker = () => {
+  if (isEnhancing.value || isRecording.value) return
+  fileInputRef.value?.click()
+}
+
+const handleFileSelected = async (event) => {
+  const file = event.target.files?.[0]
+  event.target.value = '' // allow picking the same file again later
+  if (!file) return
+  await submitForEnhancement(file, file.name)
+}
 
 /* ---------- Timer ---------- */
 const elapsed = ref(0)
@@ -62,9 +133,8 @@ let recorderStream = null
 let mimeType = ''
 
 let mediaRecorder = null
-let segmentIndex = 0
-let segmentStartMs = 0
-let sessionId = ''
+let recordedChunks = []
+let recordingFilename = ''
 
 const pickMimeType = () => {
   const options = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
@@ -82,7 +152,7 @@ const buildAudioGraph = async () => {
   audioStream = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: noiseRemoval.value,
-      noiseSuppression: noiseRemoval.value, // browser's built-in noise suppression
+      noiseSuppression: noiseRemoval.value,
       autoGainControl: audioEnhancer.value,
       channelCount: 1
     }
@@ -95,7 +165,6 @@ const buildAudioGraph = async () => {
   let node = micSource
 
   if (audioEnhancer.value) {
-    // light "enhancer": cut low rumble, then level out loud/quiet parts
     const highpass = audioCtx.createBiquadFilter()
     highpass.type = 'highpass'
     highpass.frequency.value = 80
@@ -116,7 +185,6 @@ const buildAudioGraph = async () => {
     node = makeup
   }
 
-  // analyser feeds the visualizer; the destination feeds the recorder
   analyser = audioCtx.createAnalyser()
   analyser.fftSize = 1024
   levelBuf = new Uint8Array(analyser.fftSize)
@@ -127,81 +195,34 @@ const buildAudioGraph = async () => {
   recorderStream = dest.stream
 }
 
-/* ---------- Segmented recording: every segment is a complete, playable file ---------- */
-const beginSegment = (startMs) => {
+/* ---------- Single-stream studio recording ---------- */
+const startSingleRecorder = () => {
+  recordedChunks = []
   const rec = new MediaRecorder(recorderStream, mimeType ? { mimeType } : undefined)
-  rec.meta = { index: segmentIndex++, final: false, chunks: [] }
+  const resolvedMime = rec.mimeType || mimeType || 'audio/webm'
+  const ext = resolvedMime.includes('mp4') ? 'm4a' : resolvedMime.includes('ogg') ? 'ogg' : 'webm'
+  recordingFilename = `studio_recording_${Date.now()}.${ext}`
 
   rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) rec.meta.chunks.push(e.data)
+    if (e.data && e.data.size > 0) recordedChunks.push(e.data)
   }
 
-  rec.onstop = () => {
-    const { index, final, chunks } = rec.meta
-    if (chunks.length) {
-      enqueueUpload(new Blob(chunks, { type: rec.mimeType || mimeType }), index, final)
+  rec.onstop = async () => {
+    const blob = new Blob(recordedChunks, { type: resolvedMime })
+    recordedChunks = []
+    teardownAudio()
+    if (blob.size > 0) {
+      await submitForEnhancement(blob, recordingFilename)
     }
-    if (final) teardownAudio() // only close the mic after the last segment is flushed
   }
 
-  rec.start() // no timeslice: one finished file when this segment stops
+  rec.start()
   mediaRecorder = rec
-  segmentStartMs = startMs
-}
-
-const rotateSegment = (recordedMs) => {
-  const prev = mediaRecorder
-  beginSegment(recordedMs) // start the next one first so no audio is lost
-  if (prev && prev.state !== 'inactive') prev.stop()
-}
-
-/* ---------- Upload queue (in order, with retries) ---------- */
-const uploadQueue = []
-const failedChunks = []
-let isUploading = false
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-
-const uploadAudioChunk = async ({ blob, index, final }) => {
-  const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'
-  const formData = new FormData()
-  formData.append('audio_chunk', blob, `studio_chunk_${index}.${ext}`)
-  formData.append('session_id', sessionId)
-  formData.append('chunk_index', String(index))
-  formData.append('is_final', String(final))
-  await api.uploadAudioChunk(formData)
-}
-
-const processQueue = async () => {
-  if (isUploading) return
-  isUploading = true
-  while (uploadQueue.length) {
-    const item = uploadQueue[0]
-    try {
-      await uploadAudioChunk(item)
-      uploadQueue.shift()
-    } catch (err) {
-      item.tries++
-      if (item.tries >= 3) {
-        uploadQueue.shift()
-        failedChunks.push(item) // kept in memory so it isn't silently lost
-        uploadError.value = `Part ${item.index + 1} could not be uploaded.`
-        console.error('Chunk upload failed:', err)
-      } else {
-        await sleep(1500 * item.tries)
-      }
-    }
-  }
-  isUploading = false
-}
-
-const enqueueUpload = (blob, index, final) => {
-  uploadQueue.push({ blob, index, final, tries: 0 })
-  processQueue()
 }
 
 /* ---------- Start / stop / pause ---------- */
 const startStudioRecording = async () => {
-  if (isStarting.value) return
+  if (isStarting.value || isEnhancing.value) return
   micError.value = ''
   uploadError.value = ''
   isStarting.value = true
@@ -209,13 +230,11 @@ const startStudioRecording = async () => {
   try {
     await buildAudioGraph()
     mimeType = pickMimeType()
-    sessionId = window.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
-    segmentIndex = 0
 
     startedAt = Date.now()
     totalPausedMs = 0
     elapsed.value = 0
-    beginSegment(0)
+    startSingleRecorder()
 
     isRecording.value = true
     isPaused.value = false
@@ -225,11 +244,10 @@ const startStudioRecording = async () => {
       if (isPaused.value) return
       const recordedMs = Date.now() - startedAt - totalPausedMs
       elapsed.value = Math.floor(recordedMs / 1000)
-      if (recordedMs - segmentStartMs >= SEGMENT_MS) rotateSegment(recordedMs)
     }, 250)
   } catch (err) {
     console.error('Studio recording error:', err)
-    teardownAudio() // release the mic if we got as far as opening it
+    teardownAudio()
     micError.value =
       err && err.name === 'NotAllowedError'
         ? 'Microphone access was blocked. Allow it in your browser settings.'
@@ -249,8 +267,7 @@ const stopStudioRecording = () => {
   mediaRecorder = null
 
   if (rec && rec.state !== 'inactive') {
-    rec.meta.final = true
-    rec.stop() // onstop uploads the last segment, then closes the mic
+    rec.stop() // onstop submits the single finished recording for enhancement
   } else {
     teardownAudio()
   }
@@ -269,17 +286,78 @@ const togglePause = () => {
   if (!isRecording.value || !mediaRecorder) return
 
   if (isPaused.value) {
-    // Resume
     totalPausedMs += Date.now() - pauseStartedAt
     if (mediaRecorder.state === 'paused') mediaRecorder.resume()
     isPaused.value = false
   } else {
-    // Pause
     pauseStartedAt = Date.now()
     if (mediaRecorder.state === 'recording') mediaRecorder.pause()
     isPaused.value = true
   }
 }
+
+/* ---------- Processing wave (shown while enhancing) ---------- */
+const waveRef = ref(null)
+
+const drawWave = (now) => {
+  const canvas = waveRef.value
+  if (!canvas) return
+
+  const w = canvas.clientWidth
+  const h = canvas.clientHeight
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  if (canvas.width !== Math.round(w * dpr)) {
+    canvas.width = Math.round(w * dpr)
+    canvas.height = Math.round(h * dpr)
+  }
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+
+  // Theme colours are read every frame, so switching themes just works
+  const css = getComputedStyle(canvas)
+  const color = (name) => css.getPropertyValue(name).trim() || css.color
+  const paint = ctx.createLinearGradient(0, 0, w, 0)
+  paint.addColorStop(0, color('--app-blue'))
+  paint.addColorStop(0.25, color('--neon-lime'))
+  paint.addColorStop(0.5, color('--light-blue'))
+  paint.addColorStop(0.75, color('--neon-lime'))
+  paint.addColorStop(1, color('--app-blue'))
+
+  const time = now / 1000
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.strokeStyle = ctx.fillStyle = paint
+
+  for (let i = 0; i < 36; i++) {
+    const k = i / 35
+    ctx.beginPath()
+    for (let n = 0; n <= 160; n++) {
+      const u = n / 160
+      const envelope = Math.exp(-(((u - 0.5) / 0.23) ** 2)) // tall middle, flat ends
+      const x = u * w
+      const y =
+        h / 2 +
+        h * 0.42 * envelope *
+          Math.sin(u * 22 - time * 3 + k * 2.4) *
+          Math.sin(u * 9 + time * 1.7 + k * 3) +
+        Math.sin(u * 30 + time * 2 + i) * 3
+      if (n) ctx.lineTo(x, y)
+      else ctx.moveTo(x, y)
+      // dotted mesh layer
+      if (i % 3 === 0) {
+        ctx.globalAlpha = 0.6
+        ctx.fillRect(x, h / 2 + (y - h / 2) * 1.2, 1.4, 1.4)
+      }
+    }
+    ctx.globalAlpha = i % 9 === 0 ? 0.85 : 0.22
+    ctx.lineWidth = i % 9 === 0 ? 1.4 : 0.7
+    ctx.stroke()
+  }
+  ctx.globalAlpha = 1
+}
+
+// With reduced motion the loop is off, so draw one still frame
+watch(isEnhancing, (on) => on && drawWave(0), { flush: 'post' })
 
 /* ---------- Studio visualizer: orbital ribbons + radial spectrum ---------- */
 const RIBBONS = 14
@@ -295,7 +373,7 @@ let last = 0
 let t = 0
 let speed = 0.35
 let amp = 0.15
-let level = 0 // real mic loudness 0..1
+let level = 0
 
 const buildRibbon = (t, i) => {
   const th = (i * Math.PI) / RIBBONS + t * 0.25
@@ -358,17 +436,21 @@ const render = () => {
 const frame = (now) => {
   const dt = Math.min((now - last) / 1000, 0.05)
   last = now
+  raf = requestAnimationFrame(frame)
+
+  if (isEnhancing.value) {
+    drawWave(now)
+    return
+  }
 
   readLevel()
   const live = isRecording.value && !isPaused.value
-  // live: follows your voice | paused: nearly frozen | idle: calm drift
   const targetSpeed = live ? 0.8 + level * 1.4 : isRecording.value ? 0.08 : 0.35
   const targetAmp = live ? 0.2 + level * 0.9 : isRecording.value ? 0.05 : 0.15
   speed += (targetSpeed - speed) * 0.05
   amp += (targetAmp - amp) * 0.08
   t += dt * speed
   render()
-  raf = requestAnimationFrame(frame)
 }
 
 onMounted(() => {
@@ -389,7 +471,24 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex-1 flex flex-col items-center justify-center text-center max-w-2xl mx-auto my-auto py-8 relative">
 
-    <!-- SIDE PANEL DRAWER FOR SAVED AUDIO CLIPS -->
+    <!-- Hidden file input for uploading an audio file to /studio/enhance -->
+    <input
+      ref="fileInputRef"
+      type="file"
+      accept="audio/*"
+      class="hidden"
+      @change="handleFileSelected"
+    />
+
+    <!-- Auto-opening modal for cleaned audio playback, download, and deletion -->
+    <CleanedAudioModal
+      :is-open="isDetailsModalOpen"
+      :track="activeCleanedTrack"
+      @close="isDetailsModalOpen = false"
+      @deleted="handleTrackDeleted"
+    />
+
+    <!-- SIDE PANEL DRAWER FOR CLEANED AUDIO TRACKS ONLY -->
     <div v-if="isDrawerOpen" class="fixed inset-0 z-50 flex">
       <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
 
@@ -399,7 +498,7 @@ onBeforeUnmount(() => {
             <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
             </svg>
-            Saved Audio Recordings
+            Cleaned Audio Tracks
           </h3>
           <button @click="isDrawerOpen = false" class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -409,14 +508,25 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex-1 overflow-y-auto py-4 space-y-3">
-          <div v-for="clip in savedAudioClips" :key="clip.id" class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
-            <div class="flex items-center justify-between mb-1">
-              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors">{{ clip.title }}</h4>
-              <span class="text-[10px] font-mono text-neonLime">{{ clip.duration }}</span>
+          <p v-if="!savedCleanedTracks.length" class="text-xs text-lightBlue/45 py-6 text-center">
+            No cleaned audio yet. Record or upload a clip to enhance it.
+          </p>
+
+          <div
+            v-for="clip in savedCleanedTracks"
+            :key="clip.id"
+            @click="openCleanedTrackModal(clip); isDrawerOpen = false"
+            class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group"
+          >
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate">
+                {{ clip.cleanedName }}
+              </h4>
+              <span class="text-[10px] font-mono text-neonLime shrink-0">MP3</span>
             </div>
             <div class="flex items-center justify-between mt-2 text-[9px] text-lightBlue/40">
-              <span>{{ clip.date }}</span>
-              <span>{{ clip.size }}</span>
+              <span>{{ clip.createdAt }}</span>
+              <span class="truncate max-w-[140px]">{{ clip.storagePath }}</span>
             </div>
           </div>
         </div>
@@ -426,22 +536,22 @@ onBeforeUnmount(() => {
     <!-- Audio Studio Specific Header Text -->
     <div class="space-y-2 mb-6">
       <h1 class="text-3xl sm:text-4xl md:text-5xl font-extrabold text-lightBlue tracking-tight lg:pb-4">
-        Hello, <span class="text-neonLime">{{ user.name }}</span>
+        Hello, <span class="text-neonLime">{{ user?.name || 'Creator' }}</span>
       </h1>
       <p class="text-sm sm:text-base text-lightBlue/70 font-light">
-        Record clean studio audio with active background noise removal.
+        Record or upload studio audio with background noise removal.
       </p>
     </div>
 
     <!-- Studio Audio Enhancer Toggles (applied when a recording starts) -->
     <div class="flex items-center gap-4 mb-6 bg-darkBgMid/60 border border-lightBlue/10 rounded-full px-5 py-2 backdrop-blur-md">
       <label class="flex items-center space-x-2 text-xs text-lightBlue/80 cursor-pointer">
-        <input type="checkbox" v-model="noiseRemoval" :disabled="isRecording" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
+        <input type="checkbox" v-model="noiseRemoval" :disabled="isRecording || isEnhancing" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
         <span>Noise Removal</span>
       </label>
       <span class="text-lightBlue/20">|</span>
       <label class="flex items-center space-x-2 text-xs text-lightBlue/80 cursor-pointer">
-        <input type="checkbox" v-model="audioEnhancer" :disabled="isRecording" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
+        <input type="checkbox" v-model="audioEnhancer" :disabled="isRecording || isEnhancing" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
         <span>Audio Enhancer</span>
       </label>
     </div>
@@ -468,15 +578,13 @@ onBeforeUnmount(() => {
     <!-- Orbital Ribbon + Radial Spectrum Visualizer Container -->
     <div class="relative w-72 h-72 sm:w-96 sm:h-96 flex items-center justify-center my-2">
 
-      <!-- pointer-events-none on every decorative layer so nothing blocks the buttons -->
       <div
         :class="[
           'absolute inset-6 rounded-full filter blur-3xl bg-neonLime transition-all duration-700 pointer-events-none',
-          isRecording && !isPaused ? 'opacity-35 scale-110 animate-pulse' : 'opacity-15 scale-100'
+          (isRecording && !isPaused) || isEnhancing ? 'opacity-35 scale-110 animate-pulse' : 'opacity-15 scale-100'
         ]"
       ></div>
 
-      <!-- Sonar ripples while recording -->
       <div
         v-for="ring in 3"
         :key="ring"
@@ -487,7 +595,15 @@ onBeforeUnmount(() => {
         :style="getRingStyle(ring)"
       ></div>
 
-      <svg viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+      <!-- Processing wave: replaces the orb and mic while enhancing -->
+      <canvas
+        v-if="isEnhancing"
+        ref="waveRef"
+        aria-hidden="true"
+        class="absolute top-0 h-full left-1/2 -translate-x-1/2 w-[94vw] max-w-2xl z-10 pointer-events-none"
+      ></canvas>
+
+      <svg v-show="!isEnhancing" viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
         <defs>
           <linearGradient id="studioGrad" x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" style="stop-color: var(--light-blue); transition: stop-color 0.4s ease" />
@@ -545,8 +661,9 @@ onBeforeUnmount(() => {
 
       <!-- Center Studio Mic Button -->
       <button
+        v-show="!isEnhancing"
         @click="toggleRecording"
-        :disabled="isStarting"
+        :disabled="isStarting || isEnhancing"
         :class="[
           'absolute z-20 w-20 h-20 sm:w-24 sm:h-24 rounded-full flex items-center justify-center transition-all duration-300 shadow-2xl group border disabled:opacity-60',
           isRecording
@@ -564,20 +681,33 @@ onBeforeUnmount(() => {
 
     </div>
 
-    <!-- BOTTOM CONTROLS: DRAWER TOGGLE & PAUSE BUTTON (relative z-30 keeps them above the animation) -->
+    <!-- BOTTOM CONTROLS -->
     <div class="relative z-30 flex items-center gap-4 mt-2">
-      <!-- Left Side: History Drawer Toggle Button -->
+      <!-- Left Side: Cleaned Tracks Drawer Toggle Button -->
       <button
         @click="isDrawerOpen = true"
         class="w-12 h-12 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
-        title="View Saved Audio Recordings"
+        title="View Cleaned Audio Tracks"
       >
         <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
         </svg>
       </button>
 
-      <!-- Right Side: Pause / Resume Button (Only visible while recording) -->
+      <!-- Center/Right: Upload Audio File Button -->
+      <button
+        @click="triggerFilePicker"
+        :disabled="isRecording || isEnhancing"
+        class="h-12 px-4 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 disabled:opacity-50 text-lightBlue text-xs font-semibold flex items-center gap-2 shadow-xl transition-all hover:scale-105 group"
+        title="Upload Audio File to Clean"
+      >
+        <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5-5m0 0l5 5m-5-5v12" />
+        </svg>
+        <span>Upload Audio</span>
+      </button>
+
+      <!-- Pause / Resume Button (Only visible while recording) -->
       <button
         v-if="isRecording"
         @click="togglePause"
@@ -595,7 +725,13 @@ onBeforeUnmount(() => {
 
     <!-- Status Text -->
     <p class="mt-4 text-xs tracking-widest uppercase font-semibold text-lightBlue/50">
-      {{ isRecording ? (isPaused ? 'Studio recording paused' : 'Studio recording active...') : 'Tap mic to record studio audio' }}
+      {{
+        isEnhancing
+          ? 'Cleaning & enhancing studio audio...'
+          : isRecording
+            ? (isPaused ? 'Studio recording paused' : 'Studio recording active...')
+            : 'Tap mic or upload audio to clean'
+      }}
     </p>
 
   </div>

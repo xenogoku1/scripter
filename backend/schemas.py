@@ -53,3 +53,12 @@ class TranscriptUpdate(BaseModel):
     cleaned_text: Optional[str] = None
     raw_text: Optional[str] = None
     duration_seconds: Optional[int] = Field(default=None, ge=0)
+
+# --- STUDIO AUDIO ENHANCEMENT SCHEMAS ---
+
+class StudioEnhanceResponse(BaseModel):
+    production_uuid: str
+    status: str
+    download_url: Optional[str] = None
+    storage_path: Optional[str] = None
+    message: str

@@ -1,8 +1,11 @@
 from datetime import datetime, timezone
 from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Form, status, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from groq import Groq
 from supabase import create_client
+import asyncio
+import httpx
 
 from database import supabase  # still used by the non-auth endpoints
 from schemas import (
@@ -13,6 +16,7 @@ from schemas import (
     TranscribeChunkResponse,
     TranscriptCreate,
     TranscriptUpdate,
+    StudioEnhanceResponse,
 )
 
 import os
@@ -40,10 +44,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# -----------------------------------
 # Groq Client & Transcription Config
-# -----------------------------------
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
@@ -53,6 +55,14 @@ CLEANUP_MODELS = [
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
 ]
+
+#Auphonic Client & Studio Config
+AUPHONIC_API_KEY = os.getenv("AUPHONIC_API_KEY")
+AUPHONIC_STUDIO_BUCKET = os.getenv("AUPHONIC_STUDIO_BUCKET", "studio-audio")
+AUPHONIC_PRESET_UUID = os.getenv("AUPHONIC_PRESET_UUID")
+AUPHONIC_DENOISE_METHOD = os.getenv("AUPHONIC_DENOISE_METHOD", "speech_isolation")
+AUPHONIC_DENOISE_AMOUNT = os.getenv("AUPHONIC_DENOISE_AMOUNT", "0")
+AUPHONIC_BASE_URL = "https://auphonic.com/api"
 
 SCRIPT_CLEANUP_PROMPT = """You are a transcript editor for a content creator's script. You receive one raw speech-to-text chunk. Remove ACCIDENTAL speech clutter and keep everything the speaker did ON PURPOSE.
 
@@ -122,17 +132,23 @@ def auth_client():
 
 def user_db_client(access_token: str):
     client = create_client(SUPABASE_URL, SUPABASE_KEY)
+    client.options.headers["Authorization"] = f"Bearer {access_token}"
     client.postgrest.auth(access_token)
     return client
 
 
-def get_authenticated_user(authorization: str | None = Header(default=None)) -> tuple[str, str]:
-    if not authorization or not authorization.lower().startswith("bearer "):
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_authenticated_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> tuple[str, str]:
+    if not credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid Authorization header."
         )
-    token = authorization.split(" ", 1)[1].strip()
+    token = credentials.credentials
     try:
         user_res = auth_client().auth.get_user(token)
         if not user_res or not user_res.user:
@@ -452,6 +468,124 @@ def forgot_password(data: dict):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
         )
+
+async def run_auphonic_enhancement(file_bytes: bytes, filename: str, title: str) -> tuple[bytes, str]:
+    """Uploads audio to Auphonic Simple API, waits for processing, and returns (output_bytes, uuid)."""
+    headers = {"Authorization": f"Bearer {AUPHONIC_API_KEY}"}
+
+    form_data: dict[str, str] = {
+        "title": title,
+        "denoise": "true",
+        "denoisemethod": AUPHONIC_DENOISE_METHOD,
+        "denoiseamount": AUPHONIC_DENOISE_AMOUNT,
+        "action": "start",
+    }
+    if AUPHONIC_PRESET_UUID:
+        form_data["preset"] = AUPHONIC_PRESET_UUID.strip()
+
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+        # 1. Create and start a production with the uploaded file
+        create_res = await client.post(
+            f"{AUPHONIC_BASE_URL}/simple/productions.json",
+            headers=headers,
+            data=form_data,
+            files={
+                "input_file": (filename, file_bytes),
+            },
+        )
+        create_res.raise_for_status()
+        prod_data = create_res.json().get("data", {})
+        uuid = prod_data.get("uuid")
+        if not uuid:
+            raise RuntimeError("Auphonic did not return a production UUID.")
+
+        # 2. Poll production status until done or error (status 3 = Done, 2 = Error in Auphonic)
+        output_url = None
+        for _ in range(60):  # up to ~3 minutes at 3s intervals
+            await asyncio.sleep(3)
+            status_res = await client.get(
+                f"{AUPHONIC_BASE_URL}/production/{uuid}.json",
+                headers=headers,
+            )
+            status_res.raise_for_status()
+            data = status_res.json().get("data", {})
+            status_code = data.get("status")
+
+            if status_code == 3:
+                output_files = data.get("output_files") or []
+                if output_files:
+                    output_url = output_files[0].get("download_url")
+                break
+            if status_code == 2:
+                raise RuntimeError(data.get("error_message") or "Auphonic processing failed.")
+
+        if not output_url:
+            raise TimeoutError("Auphonic production timed out or produced no output file.")
+
+        # 3. Download the enhanced audio file
+        audio_res = await client.get(output_url, headers=headers)
+        audio_res.raise_for_status()
+        return audio_res.content, uuid
+
+
+@app.post("/studio/enhance", response_model=StudioEnhanceResponse)
+async def enhance_studio_audio(
+    audio_file: UploadFile = File(...),
+    title: str = Form("Studio Enhanced Track"),
+    auth_data: tuple[str, str] = Depends(get_authenticated_user),
+):
+    if not AUPHONIC_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="AUPHONIC_API_KEY is not configured on the server.",
+        )
+
+    user_id, token = auth_data
+    raw_bytes = await audio_file.read()
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded audio file is empty.",
+        )
+
+    filename = audio_file.filename or "recording.webm"
+
+    try:
+        enhanced_bytes, production_uuid = await run_auphonic_enhancement(
+            file_bytes=raw_bytes,
+            filename=filename,
+            title=title.strip() or "Studio Enhanced Track",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Auphonic enhancement failed: {str(e)}",
+        )
+
+    # Upload enhanced audio to private Supabase Storage bucket and issue a 1-hour signed URL
+    storage_path = f"{user_id}/{int(datetime.now(timezone.utc).timestamp())}_enhanced.mp3"
+    try:
+        db = user_db_client(token)
+        db.storage.from_(AUPHONIC_STUDIO_BUCKET).upload(
+            path=storage_path,
+            file=enhanced_bytes,
+            file_options={"content-type": "audio/mpeg", "upsert": "false"},
+        )
+        signed = db.storage.from_(AUPHONIC_STUDIO_BUCKET).create_signed_url(storage_path, 3600)
+        download_url = (signed or {}).get("signedURL") or (signed or {}).get("signed_url")
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to upload enhanced audio to Supabase Storage: {str(e)}",
+        )
+
+    return StudioEnhanceResponse(
+        production_uuid=production_uuid,
+        status="done",
+        download_url=download_url,
+        storage_path=storage_path,
+        message="Audio enhanced and saved to Supabase Storage.",
+    )
 
 @app.get("/ping")
 def keep_alive():

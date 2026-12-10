@@ -40,6 +40,14 @@ export default {
       },
     })
   },
+  enhanceStudioAudio(formData) {
+    return apiClient.post('/studio/enhance', formData, {
+      timeout: 240000, // 4 min to allow Auphonic polling on longer clips
+      headers: {
+        'Content-Type': undefined,
+      },
+    })
+  },
   getTranscripts() {
     return apiClient.get('/transcripts')
   },

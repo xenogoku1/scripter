@@ -15,7 +15,7 @@ const sections = [
     title: 'Landing Page & Account Access',
     points: [
       'Welcome page explains what Scripter does and lets you sign up, log in, or jump straight into your workspace if already signed in.',
-      'Sign up with your name, email, and passwordâ€”or continue with Google.',
+      'Sign up with your name, email, and password\u2014or continue with Google.',
       'Use Forgot Password to request a reset link by email.',
     ],
   },
@@ -29,7 +29,7 @@ const sections = [
   {
     title: 'Transcribe',
     points: [
-      'Press the microphone button and talkâ€”pause and resume anytime, or upload an audio file instead.',
+      'Press the microphone button and talk\u2014pause and resume anytime, or upload an audio file instead.',
       'Transcribes your voice and cleans it up by removing accidental "ums", stumbles, false starts, and repeated mistakes while keeping intentional emphasis, jokes, and style.',
       'Saved transcripts let you read the cleaned version, preview the original raw text, edit the title and text, and record more audio to append onto the same transcript.',
     ],
@@ -76,9 +76,7 @@ const sections = [
         </h2>
       </div>
 
-      <span
-        class="inline-flex items-center gap-2 text-xs font-mono text-lightBlue/75 shrink-0"
-      >
+      <span class="inline-flex items-center gap-2 text-xs font-mono text-lightBlue/75 shrink-0">
         <span>{{ isExpanded ? 'Hide' : 'Show' }}</span>
         <svg
           class="w-4 h-4 text-neonLime transition-transform duration-200"
@@ -114,7 +112,7 @@ const sections = [
             :key="point"
             class="flex items-start gap-2 text-xs text-lightBlue/80 leading-relaxed"
           >
-            <span class="text-neonLime font-mono mt-0.5">â€º</span>
+            <span class="text-neonLime font-mono mt-0.5">&rsaquo;</span>
             <span>{{ point }}</span>
           </li>
         </ul>
@@ -122,4 +120,3 @@ const sections = [
     </div>
   </section>
 </template>
-

@@ -11,7 +11,7 @@ export default defineConfig({
     vue(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["favicon.ico", "logo.png"],
+      includeAssets: ["logo.png"],
       manifest: {
         id: "/",
         name: "Scripter",
@@ -25,10 +25,22 @@ export default defineConfig({
         background_color: "#0B0C0E",
         icons: [
           {
-            src: "/logo.png",
-            sizes: "492x507",
+            src: "/pwa-192x192.png",
+            sizes: "192x192",
             type: "image/png",
             purpose: "any",
+          },
+          {
+            src: "/pwa-512x512.png",
+            sizes: "512x512",
+            type: "image/png",
+            purpose: "any",
+          },
+          {
+            src: "/pwa-maskable-512x512.png",
+            sizes: "512x512",
+            type: "image/png",
+            purpose: "maskable",
           },
         ],
       },

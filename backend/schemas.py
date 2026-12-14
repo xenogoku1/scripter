@@ -6,7 +6,7 @@ from typing import Optional
 class UserRegister(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8, description="Password must be at least 8 characters")
-    username: str = Field(..., min_length=3, max_length=50, description="Username must be between 3 and 50 characters")
+    username: str = Field(..., min_length=2, max_length=50, description="Username must be between 2 and 50 characters")
 
 class UserLogin(BaseModel):
     email: EmailStr

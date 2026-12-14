@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import api from '@/services/api'
-import { supabase } from '@/services/supabase' 
+import { supabase } from '@/services/supabase'
 import CleanedAudioModal from '@/components/CleanedAudioModal.vue'
 
 defineProps({
@@ -23,6 +23,11 @@ const fileInputRef = ref(null)
 const isDrawerOpen = ref(false)
 const savedCleanedTracks = ref([])
 
+// 3-dots menu & delete state in drawer
+const openMenuId = ref(null)
+const deletingTrackId = ref(null)
+const drawerError = ref('')
+
 // Modal state for auto-opening cleaned audio details
 const isDetailsModalOpen = ref(false)
 const activeCleanedTrack = ref(null)
@@ -34,17 +39,81 @@ const buildCleanedBaseName = (rawName = 'studio_take') => {
   return withoutExt.endsWith('_cleaned') ? withoutExt : `${withoutExt}_cleaned`
 }
 
-const openCleanedTrackModal = (track) => {
-  activeCleanedTrack.value = track
-  isDetailsModalOpen.value = true
+const toggleItemMenu = (id, event) => {
+  event.stopPropagation()
+  openMenuId.value = openMenuId.value === id ? null : id
 }
 
-const handleTrackDeleted = (deletedPath) => {
+const closeItemMenu = () => {
+  openMenuId.value = null
+}
+
+const editingId = ref(null)
+const renameValue = ref('')
+const vFocus = { mounted: (el) => { el.focus(); el.select() } }
+
+const startRename = (clip) => {
+  openMenuId.value = null
+  editingId.value = clip.id
+  renameValue.value = clip.cleanedName
+}
+
+const cancelRename = () => {
+  editingId.value = null
+}
+
+const saveRename = (clip) => {
+  const name = renameValue.value.replace(/[\\/:*?"<>|]+/g, '').trim()
+  if (name) {
+    clip.title = name
+    clip.cleanedName = name // also becomes the download filename
+  }
+  cancelRename()
+}
+
+const openCleanedTrackModal = (track) => {
+  if (editingId.value === track.id) return
+  openMenuId.value = null
+  activeCleanedTrack.value = track
+  isDetailsModalOpen.value = true
+  isDrawerOpen.value = false
+}
+
+const removeTrackFromState = (deletedPath) => {
   savedCleanedTracks.value = savedCleanedTracks.value.filter(
     (item) => item.storagePath !== deletedPath
   )
   if (activeCleanedTrack.value?.storagePath === deletedPath) {
     activeCleanedTrack.value = null
+    isDetailsModalOpen.value = false
+  }
+}
+
+const handleTrackDeleted = (deletedPath) => {
+  removeTrackFromState(deletedPath)
+}
+
+const handleDeleteClipFromDrawer = async (clip, event) => {
+  event?.stopPropagation()
+  if (!clip?.storagePath || deletingTrackId.value) return
+
+  openMenuId.value = null
+  drawerError.value = ''
+  deletingTrackId.value = clip.id
+
+  try {
+    const { error } = await supabase.storage
+      .from('studio-audio')
+      .remove([clip.storagePath])
+
+    if (error) throw error
+
+    removeTrackFromState(clip.storagePath)
+  } catch (err) {
+    console.error('Drawer storage delete error:', err)
+    drawerError.value = err?.message || 'Could not delete audio from storage.'
+  } finally {
+    deletingTrackId.value = null
   }
 }
 
@@ -52,6 +121,7 @@ const handleTrackDeleted = (deletedPath) => {
 const submitForEnhancement = async (fileOrBlob, originalFilename) => {
   if (!fileOrBlob || isEnhancing.value) return
   uploadError.value = ''
+  drawerError.value = ''
   isEnhancing.value = true
 
   const cleanedName = buildCleanedBaseName(originalFilename)
@@ -151,6 +221,7 @@ const teardownAudio = () => {
 const buildAudioGraph = async () => {
   audioStream = await navigator.mediaDevices.getUserMedia({
     audio: {
+      deviceId: { ideal: localStorage.getItem('scripter_selected_mic_id') || undefined },
       echoCancellation: noiseRemoval.value,
       noiseSuppression: noiseRemoval.value,
       autoGainControl: audioEnhancer.value,
@@ -298,6 +369,16 @@ const togglePause = () => {
 
 /* ---------- Processing wave (shown while enhancing) ---------- */
 const waveRef = ref(null)
+let mix = 0 // 0 = idle orb, 1 = full processing wave
+
+// Every ribbon has its own frequency, speed, direction, pulse and drift
+const LAYERS = [
+  { freq: 7, speed: 1.1, amp: 0.4, pulse: 1.3, drift: 0.5 },
+  { freq: 13, speed: -2.3, amp: 0.28, pulse: 2.1, drift: -0.9 },
+  { freq: 22, speed: 3.6, amp: 0.18, pulse: 3.4, drift: 1.4 },
+  { freq: 4, speed: -0.7, amp: 0.32, pulse: 0.8, drift: -0.35 },
+  { freq: 38, speed: 5.5, amp: 0.12, pulse: 4.7, drift: 2.1 }
+]
 
 const drawWave = (now) => {
   const canvas = waveRef.value
@@ -325,39 +406,75 @@ const drawWave = (now) => {
   paint.addColorStop(1, color('--app-blue'))
 
   const time = now / 1000
+  const scan = ((time * 0.5) % 1.4) - 0.2 // pulse sweeping left to right
   ctx.globalCompositeOperation = 'lighter'
   ctx.strokeStyle = ctx.fillStyle = paint
 
-  for (let i = 0; i < 36; i++) {
-    const k = i / 35
-    ctx.beginPath()
-    for (let n = 0; n <= 160; n++) {
-      const u = n / 160
-      const envelope = Math.exp(-(((u - 0.5) / 0.23) ** 2)) // tall middle, flat ends
-      const x = u * w
+  LAYERS.forEach((layer, li) => {
+    const centre = 0.5 + 0.22 * Math.sin(time * layer.drift + li * 2)
+    const swell = 0.8 + 0.2 * Math.sin(time * layer.pulse + li)
+    const dotted = li === 2 || li === 4
+
+    // One point on this ribbon; phase shifts the second edge to give it body
+    const at = (n, phase) => {
+      const u = n / 180
+      const envelope = Math.exp(-(((u - centre) / 0.24) ** 2)) * Math.sin(Math.PI * u)
+      const boost = 1 + 0.7 * Math.exp(-(((u - scan) / 0.06) ** 2))
       const y =
         h / 2 +
-        h * 0.42 * envelope *
-          Math.sin(u * 22 - time * 3 + k * 2.4) *
-          Math.sin(u * 9 + time * 1.7 + k * 3) +
-        Math.sin(u * 30 + time * 2 + i) * 3
-      if (n) ctx.lineTo(x, y)
-      else ctx.moveTo(x, y)
-      // dotted mesh layer
-      if (i % 3 === 0) {
-        ctx.globalAlpha = 0.6
-        ctx.fillRect(x, h / 2 + (y - h / 2) * 1.2, 1.4, 1.4)
-      }
+        h * layer.amp * swell * mix * envelope * boost *
+        Math.sin(u * layer.freq - time * layer.speed * 2 + phase)
+      return [u * w, y, envelope * mix]
     }
-    ctx.globalAlpha = i % 9 === 0 ? 0.85 : 0.22
-    ctx.lineWidth = i % 9 === 0 ? 1.4 : 0.7
+
+    if (dotted) {
+      ctx.globalAlpha = 0.7
+      for (let row = 0; row < 4; row++) {
+        for (let n = 0; n <= 180; n += 2) {
+          const [x, y] = at(n, row * 0.35)
+          ctx.fillRect(x, y, 2.4, 2.4)
+        }
+      }
+      return
+    }
+
+    // Solid translucent band between two edges
+    ctx.beginPath()
+    for (let n = 0; n <= 180; n++) {
+      const [x, y, e] = at(n, 0)
+      ctx.lineTo(x, y - e * h * 0.025)
+    }
+    for (let n = 180; n >= 0; n--) {
+      const [x, y, e] = at(n, 1.1)
+      ctx.lineTo(x, y + e * h * 0.025)
+    }
+    ctx.closePath()
+    ctx.globalAlpha = 0.3
+    ctx.fill()
+
+    // Thick bright crest with a soft glow around it
+    ctx.beginPath()
+    for (let n = 0; n <= 180; n++) {
+      const [x, y] = at(n, 0)
+      ctx.lineTo(x, y)
+    }
+    ctx.lineJoin = ctx.lineCap = 'round'
+    ctx.globalAlpha = 0.15
+    ctx.lineWidth = 14
     ctx.stroke()
-  }
+    ctx.globalAlpha = 0.9
+    ctx.lineWidth = 4.5
+    ctx.stroke()
+  })
   ctx.globalAlpha = 1
 }
 
 // With reduced motion the loop is off, so draw one still frame
-watch(isEnhancing, (on) => on && drawWave(0), { flush: 'post' })
+watch(isEnhancing, (on) => {
+  if (raf) return
+  mix = on ? 1 : 0
+  drawWave(1000)
+}, { flush: 'post' })
 
 /* ---------- Studio visualizer: orbital ribbons + radial spectrum ---------- */
 const RIBBONS = 14
@@ -438,10 +555,10 @@ const frame = (now) => {
   last = now
   raf = requestAnimationFrame(frame)
 
-  if (isEnhancing.value) {
-    drawWave(now)
-    return
-  }
+  // Ease between orb and wave in both directions
+  mix += ((isEnhancing.value ? 1 : 0) - mix) * Math.min(1, dt * 2.5)
+  if (mix > 0.01) drawWave(now)
+  if (isEnhancing.value && mix > 0.95) return // orb is hidden, stop updating it
 
   readLevel()
   const live = isRecording.value && !isPaused.value
@@ -472,58 +589,91 @@ onBeforeUnmount(() => {
   <div class="flex-1 flex flex-col items-center justify-center text-center max-w-2xl mx-auto my-auto py-8 relative">
 
     <!-- Hidden file input for uploading an audio file to /studio/enhance -->
-    <input
-      ref="fileInputRef"
-      type="file"
-      accept="audio/*"
-      class="hidden"
-      @change="handleFileSelected"
-    />
+    <input ref="fileInputRef" type="file" accept="audio/*" class="hidden" @change="handleFileSelected" />
 
     <!-- Auto-opening modal for cleaned audio playback, download, and deletion -->
-    <CleanedAudioModal
-      :is-open="isDetailsModalOpen"
-      :track="activeCleanedTrack"
-      @close="isDetailsModalOpen = false"
-      @deleted="handleTrackDeleted"
-    />
+    <CleanedAudioModal :is-open="isDetailsModalOpen" :track="activeCleanedTrack" @close="isDetailsModalOpen = false"
+      @deleted="handleTrackDeleted" />
 
     <!-- SIDE PANEL DRAWER FOR CLEANED AUDIO TRACKS ONLY -->
     <div v-if="isDrawerOpen" class="fixed inset-0 z-50 flex">
-      <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
+      <div @click="isDrawerOpen = false; closeItemMenu()"
+        class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"></div>
 
-      <div class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full text-left">
+      <div @click="closeItemMenu"
+        class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full text-left">
         <div class="flex items-center justify-between pb-4 border-b border-lightBlue/10">
           <h3 class="font-bold text-sm text-lightBlue flex items-center gap-2">
             <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10">
+              </path>
             </svg>
             Cleaned Audio Tracks
           </h3>
-          <button @click="isDrawerOpen = false" class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
+          <button @click="isDrawerOpen = false; closeItemMenu()"
+            class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
             </svg>
           </button>
         </div>
 
+        <p v-if="drawerError" class="text-[11px] text-red-400 pt-3">{{ drawerError }}</p>
+
         <div class="flex-1 overflow-y-auto py-4 space-y-3">
           <p v-if="!savedCleanedTracks.length" class="text-xs text-lightBlue/45 py-6 text-center">
             No cleaned audio yet. Record or upload a clip to enhance it.
           </p>
 
-          <div
-            v-for="clip in savedCleanedTracks"
-            :key="clip.id"
-            @click="openCleanedTrackModal(clip); isDrawerOpen = false"
-            class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group"
-          >
-            <div class="flex items-center justify-between gap-2 mb-1">
-              <h4 class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate">
+          <div v-for="clip in savedCleanedTracks" :key="clip.id" @click="openCleanedTrackModal(clip)"
+            class="relative p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
+            <div class="flex items-start justify-between gap-2 mb-1">
+
+              <form v-if="editingId === clip.id" @submit.prevent="saveRename(clip)" @click.stop
+                class="flex-1 min-w-0 space-y-2">
+                <input v-model="renameValue" v-focus maxlength="100" @keydown.esc="cancelRename"
+                  class="w-full rounded-md bg-darkBgMid border border-lightBlue/20 px-2 py-1 text-xs text-lightBlue focus:border-neonLime focus:outline-none" />
+                <div class="flex gap-3 text-[11px]">
+                  <button type="submit" class="text-neonLime">Save</button>
+                  <button type="button" @click="cancelRename" class="text-lightBlue/60">Cancel</button>
+                </div>
+              </form>
+              <h4 v-else
+                class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-1">
                 {{ clip.cleanedName }}
               </h4>
-              <span class="text-[10px] font-mono text-neonLime shrink-0">MP3</span>
+
+              <div class="flex items-center gap-1.5 shrink-0 relative">
+                <span class="text-[10px] font-mono text-neonLime">MP3</span>
+
+                <!-- 3-Dots Menu Trigger -->
+                <button type="button" :disabled="deletingTrackId === clip.id" @click="toggleItemMenu(clip.id, $event)"
+                  class="p-1 rounded-md text-lightBlue/60 hover:text-lightBlue hover:bg-white/10 disabled:opacity-40 transition-colors"
+                  title="Track options">
+                  <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                    <circle cx="12" cy="5" r="1.8" />
+                    <circle cx="12" cy="12" r="1.8" />
+                    <circle cx="12" cy="19" r="1.8" />
+                  </svg>
+                </button>
+
+                <!-- Dropdown Menu -->
+                <div v-if="openMenuId === clip.id" @click.stop
+                  class="absolute right-0 top-7 z-20 w-32 bg-darkBgMid border border-lightBlue/15 rounded-lg shadow-xl py-1 text-left">
+                  <button type="button" @click="startRename(item)"
+                    class="w-full px-3 py-1.5 text-xs text-lightBlue hover:bg-white/5 flex items-center gap-2 transition-colors">
+                    Rename
+                  </button>
+                  <button type="button" :disabled="deletingTrackId === clip.id"
+                    @click="handleDeleteClipFromDrawer(clip, $event)"
+                    class="w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-50 flex items-center gap-2 transition-colors">
+                    {{ deletingTrackId === clip.id ? 'Deleting...' : 'Delete' }}
+                  </button>
+                </div>
+              </div>
             </div>
+
             <div class="flex items-center justify-between mt-2 text-[9px] text-lightBlue/40">
               <span>{{ clip.createdAt }}</span>
               <span class="truncate max-w-[140px]">{{ clip.storagePath }}</span>
@@ -544,14 +694,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Studio Audio Enhancer Toggles (applied when a recording starts) -->
-    <div class="flex items-center gap-4 mb-6 bg-darkBgMid/60 border border-lightBlue/10 rounded-full px-5 py-2 backdrop-blur-md">
+    <div
+      class="flex items-center gap-4 mb-6 bg-darkBgMid/60 border border-lightBlue/10 rounded-full px-5 py-2 backdrop-blur-md">
       <label class="flex items-center space-x-2 text-xs text-lightBlue/80 cursor-pointer">
-        <input type="checkbox" v-model="noiseRemoval" :disabled="isRecording || isEnhancing" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
+        <input type="checkbox" v-model="noiseRemoval" :disabled="isRecording || isEnhancing"
+          class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
         <span>Noise Removal</span>
       </label>
       <span class="text-lightBlue/20">|</span>
       <label class="flex items-center space-x-2 text-xs text-lightBlue/80 cursor-pointer">
-        <input type="checkbox" v-model="audioEnhancer" :disabled="isRecording || isEnhancing" class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
+        <input type="checkbox" v-model="audioEnhancer" :disabled="isRecording || isEnhancing"
+          class="rounded accent-neonLime bg-darkBgEnd border-lightBlue/20" />
         <span>Audio Enhancer</span>
       </label>
     </div>
@@ -560,50 +713,38 @@ onBeforeUnmount(() => {
     <p v-if="uploadError" class="text-xs text-amber-400 mb-4">{{ uploadError }}</p>
 
     <!-- Recording timer -->
-    <div
-      :class="[
-        'flex items-center gap-2 font-mono tabular-nums text-lg sm:text-xl tracking-widest transition-all duration-500 mb-2',
-        isRecording ? 'text-neonLime opacity-100' : 'text-lightBlue/30 opacity-70'
-      ]"
-    >
-      <span
-        :class="[
-          'w-2 h-2 rounded-full transition-colors duration-300',
-          isRecording ? (isPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse') : 'bg-lightBlue/20'
-        ]"
-      ></span>
+    <div :class="[
+      'flex items-center gap-2 font-mono tabular-nums text-lg sm:text-xl tracking-widest transition-all duration-500 mb-2',
+      isRecording ? 'text-neonLime opacity-100' : 'text-lightBlue/30 opacity-70'
+    ]">
+      <span :class="[
+        'w-2 h-2 rounded-full transition-colors duration-300',
+        isRecording ? (isPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse') : 'bg-lightBlue/20'
+      ]"></span>
       {{ isPaused ? 'Paused — ' + timeLabel : timeLabel }}
     </div>
 
     <!-- Orbital Ribbon + Radial Spectrum Visualizer Container -->
     <div class="relative w-72 h-72 sm:w-96 sm:h-96 flex items-center justify-center my-2">
 
-      <div
-        :class="[
-          'absolute inset-6 rounded-full filter blur-3xl bg-neonLime transition-all duration-700 pointer-events-none',
-          (isRecording && !isPaused) || isEnhancing ? 'opacity-35 scale-110 animate-pulse' : 'opacity-15 scale-100'
-        ]"
-      ></div>
+      <div :class="[
+        'absolute inset-6 rounded-full filter blur-3xl bg-neonLime transition-all duration-700 pointer-events-none',
+        (isRecording && !isPaused) || isEnhancing ? 'opacity-35 scale-110 animate-pulse' : 'opacity-15 scale-100'
+      ]"></div>
 
-      <div
-        v-for="ring in 3"
-        :key="ring"
-        :class="[
-          'absolute rounded-full border border-neonLime/30 transition-opacity duration-700 pointer-events-none',
-          isRecording && !isPaused ? 'animate-ping opacity-30' : 'opacity-0'
-        ]"
-        :style="getRingStyle(ring)"
-      ></div>
+      <div v-for="ring in 3" :key="ring" :class="[
+        'absolute rounded-full border border-neonLime/30 transition-opacity duration-700 pointer-events-none',
+        isRecording && !isPaused ? 'animate-ping opacity-30' : 'opacity-0'
+      ]" :style="getRingStyle(ring)"></div>
 
       <!-- Processing wave: replaces the orb and mic while enhancing -->
-      <canvas
-        v-if="isEnhancing"
-        ref="waveRef"
-        aria-hidden="true"
-        class="absolute top-0 h-full left-1/2 -translate-x-1/2 w-[94vw] max-w-2xl z-10 pointer-events-none"
-      ></canvas>
+      <canvas ref="waveRef" aria-hidden="true"
+        class="absolute top-0 h-full left-1/2 -translate-x-1/2 w-[94vw] max-w-2xl z-10 pointer-events-none transition-opacity duration-1000"
+        :class="isEnhancing ? 'opacity-100' : 'opacity-0'"></canvas>
 
-      <svg v-show="!isEnhancing" viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
+      <svg viewBox="0 0 200 200"
+        class="absolute inset-0 w-full h-full overflow-visible pointer-events-none transition-all duration-1000"
+        :class="isEnhancing ? 'opacity-0 scale-50' : 'opacity-100 scale-100'">
         <defs>
           <linearGradient id="studioGrad" x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" style="stop-color: var(--light-blue); transition: stop-color 0.4s ease" />
@@ -616,65 +757,38 @@ onBeforeUnmount(() => {
         </defs>
 
         <g filter="url(#studioGlow)" opacity="0.8">
-          <path
-            v-for="(d, i) in ribbons"
-            :key="'g' + i"
-            :d="d"
-            fill="none"
-            stroke="url(#studioGrad)"
-            stroke-width="2.5"
-          />
+          <path v-for="(d, i) in ribbons" :key="'g' + i" :d="d" fill="none" stroke="url(#studioGrad)"
+            stroke-width="2.5" />
         </g>
 
         <g style="mix-blend-mode: screen">
-          <path
-            v-for="(d, i) in ribbons"
-            :key="'r' + i"
-            :d="d"
-            fill="none"
-            stroke="url(#studioGrad)"
-            :stroke-width="i % 2 === 0 ? 0.9 : 0.5"
-            :opacity="0.45 + (i % 3) * 0.2"
-          />
+          <path v-for="(d, i) in ribbons" :key="'r' + i" :d="d" fill="none" stroke="url(#studioGrad)"
+            :stroke-width="i % 2 === 0 ? 0.9 : 0.5" :opacity="0.45 + (i % 3) * 0.2" />
         </g>
 
-        <circle
-          cx="100" cy="100" r="84"
-          fill="none"
-          stroke="url(#studioGrad)"
-          stroke-width="0.6"
-          stroke-dasharray="1.5 5"
-          stroke-linecap="round"
-          opacity="0.7"
-          :transform="'rotate(' + ringDeg + ' 100 100)'"
-        />
+        <circle cx="100" cy="100" r="84" fill="none" stroke="url(#studioGrad)" stroke-width="0.6"
+          stroke-dasharray="1.5 5" stroke-linecap="round" opacity="0.7"
+          :transform="'rotate(' + ringDeg + ' 100 100)'" />
 
-        <path
-          :d="bars"
-          fill="none"
-          stroke="url(#studioGrad)"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          opacity="0.95"
-        />
+        <path :d="bars" fill="none" stroke="url(#studioGrad)" stroke-width="1.6" stroke-linecap="round"
+          opacity="0.95" />
       </svg>
 
       <!-- Center Studio Mic Button -->
-      <button
-        v-show="!isEnhancing"
-        @click="toggleRecording"
-        :disabled="isStarting || isEnhancing"
-        :class="[
+      <button :style="isEnhancing ? { opacity: 0, transform: 'scale(0.5)', transitionDuration: '1000ms' } : null"
+        @click="toggleRecording" :disabled="isStarting || isEnhancing" :class="[
           'absolute z-20 w-20 h-20 sm:w-24 sm:h-24 rounded-full flex items-center justify-center transition-all duration-300 shadow-2xl group border disabled:opacity-60',
           isRecording
             ? 'bg-red-500 border-red-400 text-white shadow-red-500/40 scale-105' + (isPaused ? '' : ' animate-pulse')
             : 'bg-neonLime border-neonLime/50 text-darkBgEnd shadow-neonLime/20 hover:scale-110'
-        ]"
-        :title="isRecording ? 'Stop Recording' : 'Start Studio Recording'"
-      >
-        <svg class="w-8 h-8 sm:w-10 sm:h-10 transition-transform duration-200 group-hover:scale-110" fill="currentColor" viewBox="0 0 24 24">
-          <path v-if="!isRecording" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"></path>
-          <path v-if="!isRecording" d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"></path>
+        ]" :title="isRecording ? 'Stop Recording' : 'Start Studio Recording'">
+        <svg class="w-8 h-8 sm:w-10 sm:h-10 transition-transform duration-200 group-hover:scale-110" fill="currentColor"
+          viewBox="0 0 24 24">
+          <path v-if="!isRecording" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z">
+          </path>
+          <path v-if="!isRecording"
+            d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z">
+          </path>
           <rect v-if="isRecording" x="7" y="7" width="10" height="10" rx="2"></rect>
         </svg>
       </button>
@@ -684,40 +798,37 @@ onBeforeUnmount(() => {
     <!-- BOTTOM CONTROLS -->
     <div class="relative z-30 flex items-center gap-4 mt-2">
       <!-- Left Side: Cleaned Tracks Drawer Toggle Button -->
-      <button
-        @click="isDrawerOpen = true"
+      <button @click="isDrawerOpen = true"
         class="w-12 h-12 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
-        title="View Cleaned Audio Tracks"
-      >
-        <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"></path>
+        title="View Cleaned Audio Tracks">
+        <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none"
+          stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round"
+            d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10">
+          </path>
         </svg>
       </button>
 
       <!-- Center/Right: Upload Audio File Button -->
-      <button
-        @click="triggerFilePicker"
-        :disabled="isRecording || isEnhancing"
+      <button @click="triggerFilePicker" :disabled="isRecording || isEnhancing"
         class="h-12 px-4 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 disabled:opacity-50 text-lightBlue text-xs font-semibold flex items-center gap-2 shadow-xl transition-all hover:scale-105 group"
-        title="Upload Audio File to Clean"
-      >
+        title="Upload Audio File to Clean">
         <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5-5m0 0l5 5m-5-5v12" />
+          <path stroke-linecap="round" stroke-linejoin="round"
+            d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5-5m0 0l5 5m-5-5v12" />
         </svg>
         <span>Upload Audio</span>
       </button>
 
       <!-- Pause / Resume Button (Only visible while recording) -->
-      <button
-        v-if="isRecording"
-        @click="togglePause"
+      <button v-if="isRecording" @click="togglePause"
         class="w-12 h-12 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-amber-400 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
-        :title="isPaused ? 'Resume Recording' : 'Pause Recording'"
-      >
+        :title="isPaused ? 'Resume Recording' : 'Pause Recording'">
         <svg v-if="isPaused" class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
           <path d="M8 5v14l11-7z"></path>
         </svg>
-        <svg v-else class="w-5 h-5 text-lightBlue/80 group-hover:text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+        <svg v-else class="w-5 h-5 text-lightBlue/80 group-hover:text-amber-400" fill="currentColor"
+          viewBox="0 0 24 24">
           <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"></path>
         </svg>
       </button>

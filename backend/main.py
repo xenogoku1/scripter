@@ -28,7 +28,7 @@ app = FastAPI(title="Scripter API", version="1.0.0")
 # Frontend configuration
 FRONTEND_URL = os.getenv(
     "FRONTEND_URL",
-    "http://localhost:5173"
+    "http://localhost:5173",
 ).rstrip("/")
 
 
@@ -37,7 +37,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        FRONTEND_URL
+        FRONTEND_URL,
+        "http://localhost:4173"
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -340,6 +341,35 @@ def update_transcript(
             detail=f"Failed to update transcript: {str(e)}"
         )
 
+
+@app.delete("/transcripts/{transcript_id}")
+def delete_transcript(
+    transcript_id: str,
+    auth_data: tuple[str, str] = Depends(get_authenticated_user),
+):
+    user_id, token = auth_data
+    try:
+        db = user_db_client(token)
+        res = (
+            db.table("transcripts")
+            .delete()
+            .eq("id", transcript_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Transcript not found."
+            )
+        return {"deleted": True, "id": transcript_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete transcript: {str(e)}"
+        )
 
 # -----------------------------------
 # AUTHENTICATION ENDPOINTS

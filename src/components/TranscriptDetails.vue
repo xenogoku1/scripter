@@ -172,6 +172,29 @@ const startAppendRecording = async () => {
   }
 }
 
+const downloadTranscript = () => {
+  const t = currentTranscript.value
+  if (!t) return
+
+  const text = showRaw.value ? t.raw_text : t.cleaned_text
+  if (!text) {
+    errorMsg.value = 'Nothing to download yet.'
+    return
+  }
+  errorMsg.value = ''
+
+  const safeName = (t.title || '').replace(/[\\/:*?"<>|]+/g, '').trim() || 'transcript'
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${safeName}${showRaw.value ? ' (raw)' : ''}.txt`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 const stopAppendRecording = () => {
   if (appendRecorder && appendRecorder.state !== 'inactive') {
     appendRecorder.stop()
@@ -187,23 +210,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div
-    v-if="currentTranscript"
+  <div v-if="currentTranscript"
     class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
-    @click.self="emit('close')"
-  >
+    @click.self="emit('close')">
     <div
-      class="w-[90vw] lg:w-[80vw] max-h-[88vh] bg-darkBgMid border border-lightBlue/20 rounded-2xl shadow-2xl p-5 sm:p-6 flex flex-col text-lightBlue overflow-hidden"
-    >
+      class="w-[90vw] lg:w-[80vw] max-h-[88vh] bg-darkBgMid border border-lightBlue/20 rounded-2xl shadow-2xl p-5 sm:p-6 flex flex-col text-lightBlue overflow-hidden">
       <!-- Header -->
       <div class="flex items-start justify-between gap-4 pb-4 border-b border-lightBlue/10">
         <div class="flex-1 min-w-0">
-          <input
-            v-if="isEditing"
-            v-model="editTitle"
-            type="text"
-            class="w-full bg-darkBgEnd/80 border border-lightBlue/20 rounded-lg px-3 py-1.5 text-base sm:text-lg font-bold text-lightBlue focus:outline-none focus:border-neonLime"
-          />
+          <input v-if="isEditing" v-model="editTitle" type="text"
+            class="w-full bg-darkBgEnd/80 border border-lightBlue/20 rounded-lg px-3 py-1.5 text-base sm:text-lg font-bold text-lightBlue focus:outline-none focus:border-neonLime" />
           <h2 v-else class="text-lg sm:text-xl font-extrabold text-lightBlue truncate">
             {{ currentTranscript.title || 'Untitled Transcript' }}
           </h2>
@@ -213,11 +229,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <button
-          @click="emit('close')"
+        <button @click="emit('close')"
           class="p-2 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5 transition-colors"
-          title="Close"
-        >
+          title="Close">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
           </svg>
@@ -228,34 +242,24 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center justify-between gap-2 py-3 border-b border-lightBlue/10 text-xs">
         <div class="flex flex-wrap items-center gap-2">
           <!-- Preview Raw Text Toggle -->
-          <button
-            @click="showRaw = !showRaw"
-            :disabled="isEditing"
-            class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue/85 disabled:opacity-40 transition-colors"
-          >
+          <button @click="showRaw = !showRaw" :disabled="isEditing"
+            class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue/85 disabled:opacity-40 transition-colors">
             {{ showRaw ? 'View Cleaned Script' : 'Preview Raw Text' }}
           </button>
 
           <!-- Edit Toggle -->
-          <button
-            v-if="!isEditing"
-            @click="isEditing = true"
-            class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue/85 transition-colors"
-          >
+          <button v-if="!isEditing" @click="isEditing = true"
+            class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue/85 transition-colors">
             Edit Text
           </button>
           <template v-else>
-            <button
-              @click="saveEdits"
-              :disabled="isSaving"
-              class="px-3 py-1.5 rounded-lg bg-neonLime text-darkBgEnd font-semibold hover:opacity-90 disabled:opacity-50 transition-opacity"
-            >
+            <button @click="saveEdits" :disabled="isSaving"
+              class="px-3 py-1.5 rounded-lg bg-neonLime text-darkBgEnd font-semibold hover:opacity-90 disabled:opacity-50 transition-opacity">
               {{ isSaving ? 'Saving...' : 'Save Changes' }}
             </button>
             <button
               @click="isEditing = false; editTitle = currentTranscript.title; editText = currentTranscript.cleaned_text"
-              class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 text-lightBlue/70 hover:text-lightBlue"
-            >
+              class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 text-lightBlue/70 hover:text-lightBlue">
               Cancel
             </button>
           </template>
@@ -269,27 +273,26 @@ onBeforeUnmount(() => {
           <span v-if="isProcessingAppend" class="text-lightBlue/60">
             Transcribing...
           </span>
-          <button
-            v-if="!isAppending"
-            @click="startAppendRecording"
-            :disabled="isProcessingAppend || isEditing"
-            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-darkBgEnd border border-neonLime/40 text-neonLime hover:bg-neonLime/10 disabled:opacity-40 transition-colors"
-          >
+          <button v-if="!isAppending" @click="startAppendRecording" :disabled="isProcessingAppend || isEditing"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-darkBgEnd border border-neonLime/40 text-neonLime hover:bg-neonLime/10 disabled:opacity-40 transition-colors">
             <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
               <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" />
-              <path d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
+              <path
+                d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
             </svg>
             Record to Add
           </button>
-          <button
-            v-else
-            @click="stopAppendRecording"
-            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500 text-white font-semibold hover:bg-red-600 transition-colors"
-          >
+          <button v-else @click="stopAppendRecording"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500 text-white font-semibold hover:bg-red-600 transition-colors">
             <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
               <rect x="6" y="6" width="12" height="12" rx="2" />
             </svg>
             Stop & Append
+          </button>
+
+          <button type="button" @click="downloadTranscript" :disabled="isEditing"
+            class="px-3 py-1.5 rounded-lg bg-darkBgEnd/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue/85 disabled:opacity-40 transition-colors">
+            Download .txt
           </button>
         </div>
       </div>
@@ -301,11 +304,8 @@ onBeforeUnmount(() => {
       <!-- Body -->
       <div class="flex-1 overflow-y-auto pt-4">
         <div v-if="isEditing" class="h-full">
-          <textarea
-            v-model="editText"
-            rows="12"
-            class="w-full h-full min-h-[240px] bg-darkBgEnd/80 border border-lightBlue/20 rounded-xl p-4 text-sm text-lightBlue leading-relaxed focus:outline-none focus:border-neonLime"
-          />
+          <textarea v-model="editText" rows="12"
+            class="w-full h-full min-h-[240px] bg-darkBgEnd/80 border border-lightBlue/20 rounded-xl p-4 text-sm text-lightBlue leading-relaxed focus:outline-none focus:border-neonLime" />
         </div>
         <div v-else class="bg-darkBgEnd/60 border border-lightBlue/10 rounded-xl p-4 sm:p-5">
           <p class="text-[11px] uppercase tracking-wider font-semibold text-neonLime/80 mb-2">

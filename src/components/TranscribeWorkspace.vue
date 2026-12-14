@@ -16,6 +16,10 @@ const micError = ref('')
 const uploadError = ref('')
 const elapsed = ref(0) // seconds recorded
 
+const audioFileInputRef = ref(null)
+const pendingUploadTitle = ref('')
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024 // 25 MB safety check
+
 /* ---------- Draft & Saved Transcripts State ---------- */
 const DRAFT_STORAGE_KEY = 'scripter_active_draft'
 const transcriptSegments = ref({}) // { [chunkIndex]: { chunk_index, raw_text, cleaned_script, model_used, is_final } }
@@ -26,6 +30,89 @@ const isDrawerOpen = ref(false)
 const savedTranscripts = ref([])
 const isLoadingTranscripts = ref(false)
 const selectedTranscript = ref(null)
+
+// 3-dots menu & delete state in drawer
+const openMenuId = ref(null)
+const deletingTranscriptId = ref(null)
+const drawerError = ref('')
+
+const toggleItemMenu = (id, event) => {
+  event.stopPropagation()
+  openMenuId.value = openMenuId.value === id ? null : id
+}
+
+const closeItemMenu = () => {
+  openMenuId.value = null
+}
+
+const editingId = ref(null)
+const renameValue = ref('')
+const isRenaming = ref(false)
+const vFocus = { mounted: (el) => { el.focus(); el.select() } }
+
+const startRename = (item) => {
+  openMenuId.value = null
+  drawerError.value = ''
+  editingId.value = item.id
+  renameValue.value = item.title || ''
+}
+
+const cancelRename = () => {
+  editingId.value = null
+}
+
+const saveRename = async (item) => {
+  if (isRenaming.value) return
+  const title = renameValue.value.trim()
+  if (!title || title === item.title) return cancelRename()
+
+  isRenaming.value = true
+  drawerError.value = ''
+  try {
+    const res = await api.updateTranscript(item.id, { title })
+    const updated = res?.data?.transcript
+    if (!updated) throw new Error('Could not rename transcript.')
+    handleTranscriptUpdated(updated)
+    cancelRename()
+  } catch (err) {
+    drawerError.value = err?.response?.data?.detail || err?.message || 'Could not rename transcript.'
+  } finally {
+    isRenaming.value = false
+  }
+}
+
+const handleOpenTranscript = (item) => {
+  if (editingId.value === item.id) return
+  openMenuId.value = null
+  selectedTranscript.value = item
+  isDrawerOpen.value = false
+
+}
+
+const handleDeleteTranscript = async (item, event) => {
+  event?.stopPropagation()
+  if (!item?.id || deletingTranscriptId.value) return
+
+  openMenuId.value = null
+  drawerError.value = ''
+  deletingTranscriptId.value = item.id
+
+  try {
+    await api.deleteTranscript(item.id)
+    savedTranscripts.value = savedTranscripts.value.filter((t) => t.id !== item.id)
+    if (selectedTranscript.value?.id === item.id) {
+      selectedTranscript.value = null
+    }
+  } catch (err) {
+    console.error('Failed to delete transcript:', err)
+    drawerError.value =
+      err?.response?.data?.detail ||
+      err?.message ||
+      'Could not delete transcript.'
+  } finally {
+    deletingTranscriptId.value = null
+  }
+}
 
 const formatDuration = (totalSeconds = 0) => {
   const s = Math.max(0, Math.floor(Number(totalSeconds) || 0))
@@ -96,6 +183,7 @@ const clearDraftStorage = () => {
 /* ---------- Supabase Transcripts Persistence ---------- */
 const fetchSavedTranscripts = async () => {
   isLoadingTranscripts.value = true
+  drawerError.value = ''
   try {
     const res = await api.getTranscripts()
     savedTranscripts.value = res?.data?.transcripts || []
@@ -106,7 +194,7 @@ const fetchSavedTranscripts = async () => {
   }
 }
 
-const persistCompletedTranscript = async (durationSec) => {
+const persistCompletedTranscript = async (durationSec, customTitle = '') => {
   const ordered = Object.values(transcriptSegments.value).sort((a, b) => a.chunk_index - b.chunk_index)
   const cleanedText = ordered
     .map((s) => (s.cleaned_script || s.raw_text || '').trim())
@@ -119,13 +207,14 @@ const persistCompletedTranscript = async (durationSec) => {
 
   if (!cleanedText && !rawText) {
     transcriptSegments.value = {}
+    pendingUploadTitle.value = ''
     clearDraftStorage()
     isTranscribing.value = false
     return
   }
 
   const nowLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-  const title = `Transcript · ${nowLabel}`
+  const title = (customTitle || '').trim() || `Transcript · ${nowLabel}`
 
   try {
     const res = await api.createTranscript({
@@ -146,6 +235,7 @@ const persistCompletedTranscript = async (durationSec) => {
     uploadError.value = 'Transcribed, but failed to save to Supabase.'
   } finally {
     transcriptSegments.value = {}
+    pendingUploadTitle.value = ''
     clearDraftStorage()
     isTranscribing.value = false
   }
@@ -157,6 +247,90 @@ const handleTranscriptUpdated = (updated) => {
   )
   if (selectedTranscript.value?.id === updated.id) {
     selectedTranscript.value = updated
+  }
+}
+
+/* ---------- Upload Existing Audio File ---------- */
+const triggerAudioUpload = () => {
+  if (isRecording.value || isTranscribing.value || isStarting.value) return
+  audioFileInputRef.value?.click()
+}
+
+const estimateAudioDurationSeconds = (file) =>
+  new Promise((resolve) => {
+    try {
+      const audio = document.createElement('audio')
+      const url = URL.createObjectURL(file)
+      audio.preload = 'metadata'
+      audio.onloadedmetadata = () => {
+        const dur = Number.isFinite(audio.duration) ? Math.round(audio.duration) : 0
+        URL.revokeObjectURL(url)
+        resolve(dur)
+      }
+      audio.onerror = () => {
+        URL.revokeObjectURL(url)
+        resolve(0)
+      }
+      audio.src = url
+    } catch {
+      resolve(0)
+    }
+  })
+
+const handleAudioFileSelected = async (event) => {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+
+  micError.value = ''
+  uploadError.value = ''
+
+  if (file.size > MAX_UPLOAD_BYTES) {
+    uploadError.value = 'Audio file is larger than 25 MB. Please choose a smaller clip.'
+    return
+  }
+
+  // Reset any in-progress draft and start a fresh transcription session for the uploaded file
+  transcriptSegments.value = {}
+  clearDraftStorage()
+  sessionId = window.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now())
+
+  const baseTitle = file.name.replace(/\.[^/.]+$/, '').trim() || 'Uploaded Audio'
+  pendingUploadTitle.value = baseTitle
+
+  const durationSec = await estimateAudioDurationSeconds(file)
+  activeRecordingSeconds.value = durationSec
+  isTranscribing.value = true
+
+  try {
+    const formData = new FormData()
+    formData.append('audio_chunk', file, file.name)
+    formData.append('session_id', sessionId)
+    formData.append('chunk_index', '0')
+    formData.append('is_final', 'true')
+
+    const response = await api.transcribeChunk(formData)
+    const data = response?.data ?? response
+
+    transcriptSegments.value = {
+      0: {
+        chunk_index: 0,
+        raw_text: data?.raw_text || '',
+        cleaned_script: data?.cleaned_script || '',
+        model_used: data?.model_used || '',
+        is_final: true
+      }
+    }
+
+    await persistCompletedTranscript(activeRecordingSeconds.value, pendingUploadTitle.value)
+  } catch (err) {
+    console.error('Audio file transcription error:', err)
+    uploadError.value =
+      err?.response?.data?.detail ||
+      err?.message ||
+      'Could not transcribe uploaded audio.'
+    isTranscribing.value = false
+    pendingUploadTitle.value = ''
   }
 }
 
@@ -201,7 +375,13 @@ const teardownAudio = () => {
 
 const buildAudioGraph = async () => {
   stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+    audio: { 
+      deviceId: { ideal: localStorage.getItem('scripter_selected_mic_id') || undefined },
+      echoCancellation: true,
+      noiseSuppression: true, 
+      autoGainControl: true, 
+      channelCount: 1 
+    }
   })
 
   audioCtx = new (window.AudioContext || window.webkitAudioContext)()
@@ -217,7 +397,6 @@ const buildAudioGraph = async () => {
   timeData = new Uint8Array(analyser.fftSize)
   freqData = new Uint8Array(analyser.frequencyBinCount)
 
-  // Stream destination for MediaRecorder chunks
   const dest = audioCtx.createMediaStreamDestination()
   source.connect(dest)
   recorderStream = dest.stream
@@ -237,7 +416,7 @@ const beginSegment = (startMs) => {
     if (chunks.length) {
       enqueueUpload(new Blob(chunks, { type: recObj.mimeType || mimeType }), index, final)
     } else if (final) {
-      persistCompletedTranscript(activeRecordingSeconds.value)
+      persistCompletedTranscript(activeRecordingSeconds.value, pendingUploadTitle.value)
       teardownAudio()
     }
   }
@@ -298,7 +477,7 @@ const processQueue = async () => {
       await uploadAudioChunk(item)
       uploadQueue.shift()
       if (item.final && uploadQueue.length === 0) {
-        await persistCompletedTranscript(activeRecordingSeconds.value)
+        await persistCompletedTranscript(activeRecordingSeconds.value, pendingUploadTitle.value)
       }
     } catch (err) {
       item.tries++
@@ -326,13 +505,13 @@ const enqueueUpload = (blob, index, final) => {
 
 /* ---------- Recording Controls ---------- */
 const toggleRecording = async () => {
-  if (isStarting.value) return
+  if (isStarting.value || isTranscribing.value) return
   micError.value = ''
   uploadError.value = ''
 
   if (!isRecording.value) {
-    // Start fresh active recording session
     transcriptSegments.value = {}
+    pendingUploadTitle.value = ''
     clearDraftStorage()
     activeRecordingSeconds.value = 0
     isTranscribing.value = false
@@ -370,7 +549,6 @@ const toggleRecording = async () => {
       isStarting.value = false
     }
   } else {
-    // Stop & Complete
     clearInterval(timerId)
     const recObj = mediaRecorder
     mediaRecorder = null
@@ -380,7 +558,7 @@ const toggleRecording = async () => {
       recObj.meta.final = true
       recObj.stop()
     } else {
-      await persistCompletedTranscript(activeRecordingSeconds.value)
+      await persistCompletedTranscript(activeRecordingSeconds.value, pendingUploadTitle.value)
       teardownAudio()
     }
 
@@ -394,12 +572,10 @@ const togglePause = () => {
   if (!isRecording.value || !mediaRecorder) return
 
   if (isPaused.value) {
-    // Resume
     totalPausedMs += Date.now() - pauseStartedAt
     if (mediaRecorder.state === 'paused') mediaRecorder.resume()
     isPaused.value = false
   } else {
-    // Pause
     pauseStartedAt = Date.now()
     if (mediaRecorder.state === 'recording') mediaRecorder.pause()
     isPaused.value = true
@@ -482,7 +658,7 @@ const buildPath = (t, i) => {
 const WAVES = 8
 const WAVE_POINTS = 90
 const waves = ref(Array.from({ length: WAVES }, () => ''))
-const proc = ref(0) // 0 = ring visible, 1 = wave visible
+const proc = ref(0)
 let wt = 0
 
 const buildWave = (t, i) => {
@@ -494,17 +670,15 @@ const buildWave = (t, i) => {
   for (let n = 0; n <= WAVE_POINTS; n++) {
     const u = n / WAVE_POINTS
     const x = u * 200
-    // tapers to nothing at both ends, like the reference
     const bell = Math.pow(Math.sin(Math.PI * u), 1.6)
-    // speech-like loud/quiet pockets that drift
     const pockets = 0.55 + 0.45 * Math.abs(Math.sin(u * 7 - t * 0.9 + i * 0.2))
     const amp = 36 * bell * pockets * pulse * strandScale
 
     const y =
       100 +
       amp *
-        (0.6 * Math.sin(u * 22 - t * 2.2 + ph) +
-          0.4 * Math.sin(u * 13 + t * 1.5 - ph * 1.3))
+      (0.6 * Math.sin(u * 22 - t * 2.2 + ph) +
+        0.4 * Math.sin(u * 13 + t * 1.5 - ph * 1.3))
 
     d += `${n ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`
   }
@@ -569,15 +743,19 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex-1 flex flex-col justify-between items-center max-w-md mx-auto w-full py-6 px-4 relative">
 
+    <!-- Hidden file input for uploading existing audio to transcribe -->
+    <input ref="audioFileInputRef" type="file" accept="audio/*" class="hidden" @change="handleAudioFileSelected" />
+
     <!-- SIDE PANEL DRAWER FOR SAVED TRANSCRIPTS -->
     <Teleport to="body">
       <div v-if="isDrawerOpen" class="fixed inset-0 z-[100] flex h-dvh">
         <!-- Backdrop -->
-        <div @click="isDrawerOpen = false" class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity">
+        <div @click="isDrawerOpen = false; closeItemMenu()"
+          class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity">
         </div>
 
         <!-- Drawer Content -->
-        <div
+        <div @click="closeItemMenu"
           class="relative w-80 max-w-full bg-darkBgMid border-r border-lightBlue/15 shadow-2xl p-5 flex flex-col z-10 h-full">
           <div class="flex items-center justify-between pb-4 border-b border-lightBlue/10">
             <h3 class="font-bold text-sm text-lightBlue flex items-center gap-2">
@@ -587,7 +765,7 @@ onBeforeUnmount(() => {
               </svg>
               Saved Transcripts
             </h3>
-            <button @click="isDrawerOpen = false"
+            <button @click="isDrawerOpen = false; closeItemMenu()"
               class="p-1 rounded-full text-lightBlue/60 hover:text-lightBlue hover:bg-white/5">
               <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
@@ -595,26 +773,69 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <p v-if="drawerError" class="text-[11px] text-red-400 pt-3">
+            {{ drawerError }}
+          </p>
+
           <!-- List of Transcripts -->
           <div class="flex-1 overflow-y-auto py-4 space-y-3">
             <p v-if="isLoadingTranscripts" class="text-xs text-lightBlue/50 text-center py-6">
               Loading transcripts...
             </p>
             <p v-else-if="!savedTranscripts.length" class="text-xs text-lightBlue/50 text-center py-6">
-              No saved transcripts yet. Finish a recording to save one here.
+              No saved transcripts yet. Finish a recording or upload audio to save one here.
             </p>
-            <div v-for="item in savedTranscripts" :key="item.id"
-              @click="selectedTranscript = item; isDrawerOpen = false"
-              class="p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
-              <div class="flex items-center justify-between mb-1">
-                <h4
-                  class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-2">
+            <div v-for="item in savedTranscripts" :key="item.id" @click="handleOpenTranscript(item)"
+              class="relative p-3 bg-darkBgEnd/70 border border-lightBlue/10 rounded-xl hover:border-neonLime/40 transition-all cursor-pointer group">
+              <div class="flex items-start justify-between gap-2 mb-1">
+
+                <form v-if="editingId === item.id" @submit.prevent="saveRename(item)" @click.stop
+                  class="flex-1 min-w-0 space-y-2">
+                  <input v-model="renameValue" v-focus maxlength="100" @keydown.esc="cancelRename"
+                    class="w-full rounded-md bg-darkBgMid border border-lightBlue/20 px-2 py-1 text-xs text-lightBlue focus:border-neonLime focus:outline-none" />
+                  <div class="flex gap-3 text-[11px]">
+                    <button type="submit" :disabled="isRenaming" class="text-neonLime disabled:opacity-50">Save</button>
+                    <button type="button" @click="cancelRename" class="text-lightBlue/60">Cancel</button>
+                  </div>
+                </form>
+                <h4 v-else
+                  class="text-xs font-semibold text-lightBlue group-hover:text-neonLime transition-colors truncate pr-1">
                   {{ item.title }}
                 </h4>
-                <span class="text-[10px] font-mono text-neonLime shrink-0">
-                  {{ formatDuration(item.duration_seconds) }}
-                </span>
+
+                <div class="flex items-center gap-1.5 shrink-0 relative">
+                  <span class="text-[10px] font-mono text-neonLime">
+                    {{ formatDuration(item.duration_seconds) }}
+                  </span>
+
+                  <!-- 3-Dots Menu Trigger -->
+                  <button type="button" :disabled="deletingTranscriptId === item.id"
+                    @click="toggleItemMenu(item.id, $event)"
+                    class="p-1 rounded-md text-lightBlue/60 hover:text-lightBlue hover:bg-white/10 disabled:opacity-40 transition-colors"
+                    title="Transcript options">
+                    <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                      <circle cx="12" cy="5" r="1.8" />
+                      <circle cx="12" cy="12" r="1.8" />
+                      <circle cx="12" cy="19" r="1.8" />
+                    </svg>
+                  </button>
+
+                  <!-- Dropdown Menu -->
+                  <div v-if="openMenuId === item.id" @click.stop
+                    class="absolute right-0 top-7 z-20 w-32 bg-darkBgMid border border-lightBlue/15 rounded-lg shadow-xl py-1 text-left">
+                    <button type="button" @click="startRename(item)"
+                      class="w-full px-3 py-1.5 text-xs text-lightBlue hover:bg-white/5 flex items-center gap-2 transition-colors">
+                      Rename
+                    </button>
+                    <button type="button" :disabled="deletingTranscriptId === item.id"
+                      @click="handleDeleteTranscript(item, $event)"
+                      class="w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 disabled:opacity-50 flex items-center gap-2 transition-colors">
+                      {{ deletingTranscriptId === item.id ? 'Deleting...' : 'Delete' }}
+                    </button>
+                  </div>
+                </div>
               </div>
+
               <p class="text-[11px] text-lightBlue/60 line-clamp-2 mb-2">
                 {{ item.cleaned_text || item.raw_text }}
               </p>
@@ -626,6 +847,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Teleport>
+
     <!-- SAVED TRANSCRIPT DETAIL VIEW -->
     <TranscriptDetails :transcript="selectedTranscript" :format-duration="formatDuration"
       :format-relative-date="formatRelativeDate" @close="selectedTranscript = null"
@@ -637,7 +859,7 @@ onBeforeUnmount(() => {
         Hello, <span class="text-neonLime">{{ user?.name }}</span>
       </h1>
       <p class="text-xs sm:text-sm text-lightBlue/70 font-light">
-        What shall we record today? Save time with smart voice transcription.
+        Record or upload audio for smart voice transcription.
       </p>
     </div>
 
@@ -679,7 +901,6 @@ onBeforeUnmount(() => {
       <svg viewBox="0 0 200 200" class="absolute inset-0 w-full h-full overflow-visible pointer-events-none"
         :style="{ opacity: proc }">
         <defs>
-          <!-- one continuous gradient across the whole wave -->
           <linearGradient id="waveGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="200" y2="0">
             <stop offset="0%" style="stop-color: var(--app-blue)" />
             <stop offset="50%" style="stop-color: var(--light-blue)" />
@@ -691,8 +912,7 @@ onBeforeUnmount(() => {
         </defs>
 
         <g filter="url(#waveGlow)" opacity="0.8">
-          <path v-for="(d, i) in waves" :key="'wg' + i" :d="d" fill="none" stroke="url(#waveGrad)"
-            stroke-width="3" />
+          <path v-for="(d, i) in waves" :key="'wg' + i" :d="d" fill="none" stroke="url(#waveGrad)" stroke-width="3" />
         </g>
         <g style="mix-blend-mode: screen">
           <path v-for="(d, i) in waves" :key="'ws' + i" :d="d" fill="none" stroke="url(#waveGrad)"
@@ -701,8 +921,7 @@ onBeforeUnmount(() => {
       </svg>
 
       <!-- Timer above the playhead (after stop) -->
-      <div class="absolute inset-x-0 top-[14%] flex justify-center pointer-events-none"
-        :style="{ opacity: proc }">
+      <div class="absolute inset-x-0 top-[14%] flex justify-center pointer-events-none" :style="{ opacity: proc }">
         <p class="font-mono tabular-nums text-xs sm:text-sm text-neonLime tracking-widest">
           {{ formatDuration(activeRecordingSeconds) }}
         </p>
@@ -724,18 +943,18 @@ onBeforeUnmount(() => {
 
     </div>
 
-    <!-- 3. BOTTOM: CONTROLS (HISTORY DRAWER BUTTON + LARGE MIC + PAUSE BUTTON) -->
+    <!-- 3. BOTTOM: CONTROLS (HISTORY DRAWER BUTTON + UPLOAD AUDIO + LARGE MIC + PAUSE BUTTON) -->
     <div class="relative z-10 w-full pb-4 flex flex-col items-center">
       <p v-if="micError" class="text-xs text-red-400 text-center pb-3">{{ micError }}</p>
       <p v-if="uploadError" class="text-xs text-amber-400 text-center pb-3">{{ uploadError }}</p>
       <p v-if="isTranscribing" class="text-xs text-neonLime text-center pb-3">
-        Finishing transcription & saving...
+        Transcribing & saving...
       </p>
 
-      <div class="flex items-center gap-4">
+      <div class="flex items-center gap-3 sm:gap-4">
         <!-- Left Side: History Drawer Toggle Button -->
         <button @click="isDrawerOpen = true"
-          class="w-14 h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
+          class="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
           title="View Saved Transcripts">
           <svg class="w-5 h-5 text-lightBlue/80 group-hover:text-neonLime transition-colors" fill="none"
             stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
@@ -744,8 +963,19 @@ onBeforeUnmount(() => {
           </svg>
         </button>
 
+        <!-- Upload Audio File Button -->
+        <button type="button" @click="triggerAudioUpload" :disabled="isRecording || isTranscribing || isStarting"
+          class="h-12 px-4 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-neonLime/50 disabled:opacity-45 text-lightBlue text-xs font-semibold flex items-center gap-2 shadow-xl transition-all hover:scale-105 group"
+          title="Upload an audio file to transcribe">
+          <svg class="w-4 h-4 text-neonLime" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round"
+              d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5-5m0 0l5 5m-5-5v12" />
+          </svg>
+          <span>Upload</span>
+        </button>
+
         <!-- Center: Large Prominent Circular Mic / Stop Button -->
-        <button @click="toggleRecording" :disabled="isStarting" :class="[
+        <button @click="toggleRecording" :disabled="isStarting || isTranscribing" :class="[
           'w-20 h-20 rounded-full flex items-center justify-center shadow-2xl transition-all duration-300 group border disabled:opacity-60',
           isRecording
             ? 'bg-red-500 border-red-400 text-white shadow-red-500/40 scale-105'
@@ -763,7 +993,7 @@ onBeforeUnmount(() => {
 
         <!-- Right Side: Pause / Resume Button (Only visible while recording) -->
         <button v-if="isRecording" @click="togglePause"
-          class="w-14 h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-amber-400 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
+          class="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-darkBgMid/80 border border-lightBlue/15 hover:border-amber-400 text-lightBlue flex items-center justify-center shadow-xl transition-all hover:scale-105 group"
           :title="isPaused ? 'Resume Recording' : 'Pause Recording'">
           <svg v-if="isPaused" class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
             <path d="M8 5v14l11-7z" />
@@ -776,7 +1006,13 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="mt-3 text-xs tracking-widest uppercase font-semibold text-lightBlue/50">
-        {{ isRecording ? (isPaused ? 'Recording paused' : 'Recording active...') : 'Tap mic to start transcription' }}
+        {{
+          isTranscribing
+            ? 'Processing audio...'
+            : isRecording
+              ? (isPaused ? 'Recording paused' : 'Recording active...')
+              : 'Tap mic or upload audio to transcribe'
+        }}
       </p>
     </div>
 

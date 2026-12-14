@@ -57,4 +57,7 @@ export default {
   updateTranscript(transcriptId, payload) {
     return apiClient.patch(`/transcripts/${transcriptId}`, payload)
   },
+  deleteTranscript(transcriptId) {
+    return apiClient.delete(`/transcripts/${transcriptId}`)
+  },
 }
